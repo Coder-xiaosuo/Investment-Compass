@@ -250,11 +250,10 @@ API 文档见 [`docs/api-document.md`](docs/api-document.md) 与 [`docs/api-full
 
 欢迎提交 Issue 与 PR。请遵循：
 
-1. 有写入权限的协作者可直接在本仓库从 `main` 新建分支。其他贡献者请先 Fork，再从 Fork 的 `main` 新建分支。
+1. Fork 本仓库，从 `main` 新建特性分支
 2. 保持 `.gitignore` 覆盖：**禁止提交任何密钥、日志与运行数据**
 3. 提交前运行对应模块的测试与 lint
 4. 提交信息使用 Conventional Commits 风格
-5. 推送分支后，向 `Coder-xiaosuo/Investment-Compass` 的 `main` 分支发起 PR
 
 ## License
 
