@@ -25,3 +25,4 @@ matplotlib>=3.9
 cryptography>=42.0.0
 # 连通性测试 / settings 同步 HTTP 客户端
 httpx>=0.27.0
+pypdf>=6.2,<7

@@ -1,4 +1,4 @@
-import axios from 'axios'
+import { createApi } from '@/lib/http'
 import { useCallback } from 'react'
 
 /** 冷启动问卷题（后端 /api/style_profile/questions） */
@@ -40,10 +40,7 @@ interface ApiResponse<T> {
   data: T
 }
 
-const api = axios.create({
-  baseURL: '/api',
-  timeout: 15000,
-})
+const api = createApi(15000)
 
 export function useStyleProfile() {
   /** 拉取冷启动题库（30 题）+ 维度定义 */

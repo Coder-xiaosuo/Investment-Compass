@@ -13,26 +13,30 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
+      '/api/stock/init-metadata': {
+        target: 'http://127.0.0.1:8002',
+        changeOrigin: true,
+      },
       // Java 后端接口路由
       '/api/stock': {
-        target: 'http://localhost:8879',
+        target: 'http://127.0.0.1:8879',
         changeOrigin: true,
       },
       '/api/market': {
-        target: 'http://localhost:8879',
+        target: 'http://127.0.0.1:8879',
         changeOrigin: true,
       },
       '/api/watchlist': {
-        target: 'http://localhost:8879',
+        target: 'http://127.0.0.1:8879',
         changeOrigin: true,
       },
       '/api/monitor': {
-        target: 'http://localhost:8879',
+        target: 'http://127.0.0.1:8879',
         changeOrigin: true,
       },
       // Python 服务接口路由（聊天、数据同步、行情等）
       '/api': {
-        target: 'http://localhost:8002',
+        target: 'http://127.0.0.1:8002',
         changeOrigin: true,
       },
     },

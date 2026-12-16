@@ -13,13 +13,14 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from providers import get_provider
 from typing import Any
 
 from services import market_data_service as mds
 from services import stock_metadata_service as sms
 from services import sync_task_service as sts
-from services.source_circuit_breaker import EASTMONEY, SINA, get_source_breaker
+from services.source_circuit_breaker import get_source_breaker
 
 logger = logging.getLogger(__name__)
 
@@ -95,11 +96,11 @@ def _fetch_incremental_bars(code: str, fetch_n: int, source: str) -> list:
         fetch_n: 需要拉取的 K 线根数（用于推算日期范围）。
         source: ``eastmoney``（东财）或 ``sina``（新浪）。
     """
-    end = datetime.now().strftime("%Y-%m-%d")
-    start = (datetime.now() - timedelta(days=max(fetch_n * 2, 60))).strftime("%Y-%m-%d")
-    if source == SINA:
-        return _fetch_yearly_sina(code, start, end)
-    return _fetch_yearly_eastmoney(code, start, end)
+    from providers.common import local_now
+    end = local_now().date()
+    start = end - timedelta(days=max(fetch_n * 2, 60))
+    provider = get_provider()
+    return provider.daily(code, start, end, route=source if provider.name == "akshare" else None)
 
 
 def sync_symbols(symbols: list[str]) -> tuple[int, list[str]]:
@@ -108,7 +109,8 @@ def sync_symbols(symbols: list[str]) -> tuple[int, list[str]]:
     - 每只股票先查本地最新交易日，无新增则跳过。
     - 主源连续失败达阈值后熔断，本批次后续标的统一走备源。
     """
-    breaker = get_source_breaker()
+    provider = get_provider()
+    breaker = get_source_breaker() if provider.name == "akshare" else None
 
     total_records = 0
     errors: list[str] = []
@@ -118,12 +120,12 @@ def sync_symbols(symbols: list[str]) -> tuple[int, list[str]]:
         audit_error: str | None = None
         try:
             code = _strip_suffix(raw_symbol)
-            source = breaker.get_source()
+            source = breaker.get_source() if breaker else provider.name
 
             latest_date = mds.get_latest_market_date(raw_symbol)
             if latest_date:
                 fetch_n = mds.estimate_days_since(latest_date)
-                if fetch_n <= 1:
+                if latest_date >= datetime.now().date():
                     logger.info("No new data needed for %s (latest: %s)", raw_symbol, latest_date)
                     sms.ensure_stock_metadata(raw_symbol)
                     continue
@@ -141,10 +143,12 @@ def sync_symbols(symbols: list[str]) -> tuple[int, list[str]]:
                     lambda c=code, n=fetch_n, s=source: _fetch_incremental_bars(c, n, s),
                     raw_symbol,
                 )
-            except Exception as exc:
-                breaker.record_failure(source)
+            except Exception:
+                if breaker:
+                    breaker.record_failure(source)
                 raise
-            breaker.record_success(source)
+            if breaker:
+                breaker.record_success(source)
 
             if not bars:
                 # 空响应极可能是限流：显式记入台账，不再静默跳过
@@ -193,65 +197,8 @@ async def sync_one_symbol(symbol: str) -> tuple[int, list[str]]:
 
 # ── 批量历史回填（重构：断点续传 + 并发） ────────────────────────────────────
 
-def _normalize_df_to_bars(df, time_col: str = "date") -> list:
-    from shared.ashare_common import normalize_ohlcv_df, df_to_bars_asc, rows_to_kline_bars
-
-    norm = normalize_ohlcv_df(df, time_col=time_col)
-    if norm.empty:
-        return []
-
-    if "amount" in norm.columns:
-        norm["amount"] = norm["amount"].fillna(0.0)
-
-    rows_asc = df_to_bars_asc(norm, time_col=time_col)
-
-    if "amount" in norm.columns:
-        for i, (_, row) in enumerate(norm.iterrows()):
-            if i < len(rows_asc):
-                rows_asc[i]["amount"] = float(row.get("amount", 0.0) or 0.0)
-
-    rows_newest = list(reversed(rows_asc))
-    return rows_to_kline_bars(rows_newest, len(rows_newest))
-
-
-def _fetch_yearly_eastmoney(code: str, start_date: str, end_date: str) -> list:
-    import akshare as ak
-
-    start = start_date.replace("-", "")
-    end = end_date.replace("-", "")
-    df = ak.stock_zh_a_hist(
-        symbol=code,
-        period="daily",
-        start_date=start,
-        end_date=end,
-        adjust="qfq",
-    )
-    return _normalize_df_to_bars(df, time_col="日期")
-
-
-def _fetch_yearly_sina(code: str, start_date: str, end_date: str) -> list:
-    import akshare as ak
-    from shared.ashare_common import symbol_with_sina_prefix
-
-    sina_code = symbol_with_sina_prefix(code)
-    start = start_date.replace("-", "")
-    end = end_date.replace("-", "")
-    df = ak.stock_zh_a_daily(
-        symbol=sina_code,
-        start_date=start,
-        end_date=end,
-        adjust="qfq",
-    )
-    return _normalize_df_to_bars(df, time_col="date")
-
-
 def _fetch_yearly_data(code: str, start_date: str, end_date: str) -> list:
-    """拉取年度历史数据，优先东财，失败回退新浪。"""
-    try:
-        return _fetch_yearly_eastmoney(code, start_date, end_date)
-    except Exception as exc:
-        logger.debug("EastMoney failed for %s (%s), fallback to Sina: %s", code, start_date, exc)
-    return _fetch_yearly_sina(code, start_date, end_date)
+    return get_provider().daily(code, date.fromisoformat(start_date), date.fromisoformat(end_date))
 
 
 def _process_single_symbol(raw_symbol: str, start_year: int, end_year: int) -> dict[str, Any]:

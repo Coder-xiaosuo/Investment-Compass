@@ -1,8 +1,8 @@
+import type { HistoryControl } from '@/hooks/useConversationHistory'
 import { useRef, useEffect, useState } from 'react'
 import type { AnalysisTraceCardData, ChatMessage, Citation, Decision, StreamDisplay } from '@/types'
 import { WelcomeCard } from './WelcomeCard'
 import { InputArea } from './InputArea'
-import { QuickEntryPanel } from './QuickEntryPanel'
 import { SubagentCard } from './SubagentCard'
 import { HITLConfirmCard } from './HITLConfirmCard'
 import { Markdown } from './Markdown'
@@ -15,6 +15,7 @@ interface ChatViewProps {
   conversationTitle: string | null
   /** 当前会话 id（流式等待提示条据此读取该会话的时序元信息） */
   conversationId: string | null
+  history: HistoryControl
   messages: ChatMessage[]
   streaming: StreamDisplay | null
   onSendMessage: (content: string) => void
@@ -241,13 +242,14 @@ function SourcesBlock({ citations, onOpenSource }: { citations: Citation[]; onOp
   )
 }
 
-export function ChatView({ conversationTitle, conversationId, messages, streaming, onSendMessage, onStop, onResume, panelOpen, onPanelToggle, onOpenSource }: ChatViewProps) {
+export function ChatView({ conversationTitle, conversationId, history, messages, streaming, onSendMessage, onStop, onResume, panelOpen, onPanelToggle, onOpenSource }: ChatViewProps) {
   const bottomRef = useRef<HTMLDivElement>(null)
 
   // 新消息、流式内容或中断卡片出现时自动滚到底部
+  const lastId = messages.at(-1)?.id
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages.length, streaming?.text, streaming?.thinkingText, streaming?.subagentCards, streaming?.isInterrupted])
+  }, [lastId, streaming?.text, streaming?.thinkingText, streaming?.subagentCards, streaming?.isInterrupted])
 
   if (!conversationTitle) {
     return (
@@ -265,7 +267,9 @@ export function ChatView({ conversationTitle, conversationId, messages, streamin
             </div>
           </div>
           <div className="mt-4 w-full min-h-0 flex-1 overflow-y-auto pb-6">
-            <QuickEntryPanel onSend={onSendMessage} />
+            <p className="mx-auto max-w-[720px] text-center text-sm text-[var(--color-text-secondary)]">
+              输入股票名称或代码，查询财务指标、研报观点和相关资讯。请核对原始来源与报告期。
+            </p>
           </div>
         </div>
       </div>
@@ -305,6 +309,11 @@ export function ChatView({ conversationTitle, conversationId, messages, streamin
       {/* 消息流区域 */}
       <div className="flex-1 overflow-y-auto scrollbar-hide px-6 py-4">
         <div className="mx-auto max-w-[720px]">
+          {history.label && (
+            <button type="button" className="w-full py-2 text-xs text-[var(--color-accent)]" onClick={history.load}>
+              {history.label}
+            </button>
+          )}
           {messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-full text-xs text-[var(--color-text-tertiary)]">
               <p>开始对话，AI 将在此展示分析过程</p>

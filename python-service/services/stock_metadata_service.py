@@ -8,25 +8,9 @@ from typing import Any, Optional
 
 from sqlalchemy import text
 
-from shared.config import settings
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
+from shared.database import new_session
 
 logger = logging.getLogger(__name__)
-
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
-
-
-def _session() -> Session:
-    return Session(_engine)
-
 
 def _strip_suffix(symbol: str) -> str:
     digits = re.sub(r"\D", "", symbol)
@@ -34,7 +18,7 @@ def _strip_suffix(symbol: str) -> str:
 
 
 def ensure_stock_metadata(symbol: str) -> None:
-    session = _session()
+    session = new_session()
     try:
         existing = session.execute(
             text("SELECT id FROM stock_metadata WHERE symbol = :sym"),
@@ -42,7 +26,7 @@ def ensure_stock_metadata(symbol: str) -> None:
         ).fetchone()
         if existing:
             return
-        stock_name = symbol
+        stock_name = None
         try:
             import akshare as ak
             code = _strip_suffix(symbol)
@@ -52,10 +36,12 @@ def ensure_stock_metadata(symbol: str) -> None:
                 val_col = "value" if "value" in df.columns else df.columns[1]
                 for item, val in zip(df[item_col], df[val_col], strict=False):
                     if str(item).strip() in ("股票简称", "名称"):
-                        stock_name = str(val)
+                        stock_name = str(val).strip() if val is not None else None
                         break
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("股票名称查询失败 %s: %s", symbol, exc)
+        if not stock_name or stock_name.lower() in {"nan", "none", "--"}:
+            return
         session.execute(
             text("""
                 INSERT INTO stock_metadata (symbol, stock_name, type, source)
@@ -74,7 +60,7 @@ def ensure_stock_metadata(symbol: str) -> None:
 
 def list_all_symbols() -> list[dict[str, str]]:
     """列出元数据库中全部股票（type='STOCK'，按代码排序）。"""
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(
             text("""
@@ -88,7 +74,7 @@ def list_all_symbols() -> list[dict[str, str]]:
 
 
 def search_stocks(keyword: str, limit: int = 10) -> list[dict[str, str]]:
-    session = _session()
+    session = new_session()
     try:
         pattern = f"%{keyword}%"
         rows = session.execute(
@@ -107,7 +93,7 @@ def search_stocks(keyword: str, limit: int = 10) -> list[dict[str, str]]:
 def init_metadata() -> dict[str, Any]:
     import akshare as ak
 
-    session = _session()
+    session = new_session()
     try:
         # 优先东财接口，失败后回退新浪接口
         df = None
@@ -140,7 +126,7 @@ def init_metadata() -> dict[str, Any]:
                     continue
 
                 stock_name = str(row.get("名称", row.get("name", row.get("股票名称", "")))).strip()
-                if not stock_name:
+                if not stock_name or stock_name.lower() in {"nan", "none", "--"}:
                     failed_count += 1
                     continue
 
@@ -265,7 +251,7 @@ def sync_list_dates() -> dict[str, Any]:
     if not list_dates:
         raise RuntimeError("交易所列表全部拉取失败，未更新 list_date")
 
-    session = _session()
+    session = new_session()
     try:
         params = [{"sym": sym, "d": d} for sym, d in list_dates.items()]
         session.execute(

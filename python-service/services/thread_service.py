@@ -9,27 +9,12 @@ import logging
 from typing import Optional
 
 from langchain_core.utils.uuid import uuid7
-from sqlalchemy import create_engine
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shared.config import settings
+from shared.database import new_session
 
 logger = logging.getLogger(__name__)
-
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
-
-
-def _session() -> Session:
-    return Session(_engine)
-
 
 def create_thread(conversation_id: int) -> str:
     """为会话创建一条 Agent 线程记录，返回 langgraph thread_id（uuid7）。
@@ -38,7 +23,7 @@ def create_thread(conversation_id: int) -> str:
     线程一对一），保证跨轮对话在同一线程上延续（会话记忆）。
     """
     thread_id = str(uuid7())
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("""
@@ -70,7 +55,7 @@ def get_or_create_thread(conversation_id: int) -> str:
     Returns:
         langgraph thread_id（字符串）。
     """
-    session = _session()
+    session = new_session()
     try:
         # 1. 会话已绑定线程
         bound = session.execute(
@@ -137,7 +122,7 @@ def mark_cancelled(thread_id: str) -> bool:
 
 
 def _update_status(thread_id: str, status: str) -> bool:
-    session = _session()
+    session = new_session()
     try:
         result = session.execute(
             text("UPDATE agent_threads SET status = :status WHERE thread_id = :tid"),
@@ -154,7 +139,7 @@ def _update_status(thread_id: str, status: str) -> bool:
 
 def get_latest_interrupted(conversation_id: int) -> Optional[str]:
     """查询该会话最近一条 INTERRUPTED 线程的 thread_id；无则返回 None。"""
-    session = _session()
+    session = new_session()
     try:
         row = session.execute(
             text("""
@@ -176,7 +161,7 @@ def get_resumable_thread(conversation_id: int) -> Optional[str]:
     方案 C 下会话与线程一对一绑定；resume 时应优先使用绑定线程，
     仅在其状态为 INTERRUPTED 时有效，否则回退到最近一条 INTERRUPTED 线程。
     """
-    session = _session()
+    session = new_session()
     try:
         # 1. 会话绑定线程：状态为 INTERRUPTED 才可续流
         bound = session.execute(

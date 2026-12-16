@@ -144,14 +144,17 @@ flowchart LR
 - 输出 `MarketDiagnosis`：`cycle_position`（通道位置）/ `direction`（bullish/bearish/neutral）/ `market_phase` / `diagnosis_confidence` / `detected_patterns` / `key_signals` / `support_levels` / `resistance_levels` / `risk_warning`
 - 解析失败兜底返回空诊断，不阻塞 Stage2
 
-**④ load_strategies_node — 策略路由（纯代码）**
-- 基线路由 `_route_strategy(market_data)`：
-  - `structure.channel_type`（bull_channel / bear_channel / trading_range）→ 对应通道策略文件
-  - `atr_pct < 1.0` → 追加窄宽通道策略
-  - `|hl_trend_pct| > 8` → 追加极速上涨/下跌分析与交易策略
-  - 追加基础文件（逐棒检查单/K线信号/止损止盈/MeasuredMove）+ A 股专属（按信号关键词匹配）
-- **Stage1 覆盖**：若 `direction` 明确（bullish/bearish）且 `cycle_position` 非 unknown，用 `_override_channel_files` 按方向替换通道族文件（bullish→上涨通道、bearish→下跌通道），其余保持
-- 拼接全部策略文本注入 `strategy_text`
+**④ load_strategies_node — 策略路由（纯代码，见 [pa_strategy_router.py](../agents/pa_strategy_router.py)）**
+- **主路径**：按《市场诊断框架》「诊断输出格式」章节的**静态路由表**（源文件第 1393–1486 行）选择文件：
+  - **策略族**（`cycle_position`）：极速族（`spike` / `micro_channel`）/ 通道族（`tight_channel` / `normal_channel` / `broad_channel`）/ 震荡族（`trading_range` / `trending_tr` / `extreme_tr`）；通道族按 `direction` 选上涨/下跌
+  - **`spike_stage`**：`active` → 极速；`ending` → 极速 + 通道（预加载）；`transitioning` → 通道
+  - **`detected_patterns`**：wedge→文件14、h1/h2/l1/l2→文件19、breakout_*→文件18(/22)、barbwire→文件21、magnet→文件22、triangle→文件27、double_top_bottom→文件28、涨停/缺口/支撑阻力/板块→A 股文件（完整表见文档第 1447–1466 行）
+  - **`climax_risk`** `warning` / `triggered` → 极速族
+  - **`alternative_cycle_position`** 非空 → 同时加载备选状态策略族
+  - 常驻基础文件（逐棒检查单 / 文件16 / 文件17 / 文件23）+ 算法补充（`atr_pct<1.0` 窄通道、`|hl_trend_pct|>8` 极速、信号关键词 A 股）
+- **`cycle_position="unknown"`** → **不加载任何策略文件**（文档硬规则：阶段二输出 wait）
+- **诊断缺失**（阶段一解析失败）→ 回退算法基线 `baseline_route(market_data)`，链路不中断
+- 拼接命中的策略**全文**注入 `strategy_text`（不切块——文档自带跨文件引用与分层结构，切块会丢细节）
 
 **⑤ inject_experience_node — 经验注入（读侧经验闭环）**
 - 从 Chroma 经验库检索相似历史案例（含失败反例）注入 `experience_refs`
@@ -173,7 +176,7 @@ TA 的确定性算法分 **4 层**，全部无 LLM（约 0.1s 内完成），为
 
 1. **指标计算层**（[pa_agent.py](../agents/pa_agent.py)）：EMA / SMA / ATR / 波段高低点
 2. **市场状态层**（`_compute_market_data`）：趋势 / 量能 / 波动 / 结构分类
-3. **策略路由层**（`_route_strategy` + Stage1 覆盖）：按状态选策略文件
+3. **策略路由层**（`pa_strategy_router.route_strategy_files`）：按阶段一诊断的状态/形态/阶段字段**静态路由**策略文件
 4. **逐棒几何特征层**（[pa_features/kline_features.py](../pa_features/kline_features.py)）：单棒/多棒形态分类
 
 #### 3.3.1 指标计算层
@@ -226,17 +229,25 @@ TA 的确定性算法分 **4 层**，全部无 LLM（约 0.1s 内完成），为
 
 #### 3.3.3 策略路由层
 
-**基线路由 `_route_strategy(market_data)`**（纯代码，按市场状态拼接策略文件）：
+**静态路由 `route_strategy_files(diagnosis, market_data)`**（纯代码，按《市场诊断框架》§诊断输出格式的静态路由表拼接策略文件）：
 
-| 触发条件 | 追加策略 |
+| 触发条件（阶段一诊断字段） | 追加策略 |
 |---|---|
-| `structure.channel_type` | 对应通道/区间文件（上涨通道 / 下跌通道 / 震荡区间，各含分析与交易两个文件） |
-| `atr_pct < 1.0` | 窄宽通道策略 |
-| `\|hl_trend_pct\| > 8` | 极速上涨/下跌（分析 + 交易） |
+| `cycle_position` = `spike` / `micro_channel` | 极速族（上涨/下跌，含分析 + 交易） |
+| `cycle_position` = `tight_channel` / `normal_channel` / `broad_channel` | 通道族（按 `direction` 选上涨/下跌，含分析 + 交易） |
+| `cycle_position` = `trading_range` / `trending_tr` / `extreme_tr` | 震荡区间族（分析 + 交易） |
+| `spike_stage` = `active` / `ending` / `transitioning` | 极速 / 极速+通道 / 通道 |
+| `detected_patterns` 命中形态表 | 对应文件：wedge→14、h1/h2/l1/l2→19、breakout_*→18(/22)、barbwire→21、magnet→22、triangle→27、double_top_bottom→28、涨停/缺口/支撑阻力/板块→A 股文件 |
+| `climax_risk` = `warning` / `triggered` | 极速族 |
+| `alternative_cycle_position` 非空 | 备选状态策略族（阶段二以主状态策略为主、备选为辅） |
+| `atr_pct < 1.0` | 窄宽通道策略（算法补充） |
+| `\|hl_trend_pct\| > 8` | 极速上涨/下跌（算法补充） |
 | 恒有 | 基础文件：逐棒分析检查单 / K线信号识别 / 止损止盈与仓位管理 / MeasuredMove |
 | 信号含关键词（涨停/缺口/支撑阻力/板块联动） | A 股专属文件 |
 
-**Stage1 方向覆盖** `_override_channel_files`：当 Stage1 诊断 `direction` 明确（bullish/bearish）且 `cycle_position` 非 unknown 时，**替换通道族文件**（bullish→上涨通道、bearish→下跌通道），其余文件保持。即：算法结构分类给出基线，LLM 市场诊断有权纠正通道方向。
+**兜底语义**：`cycle_position="unknown"`（数据不足）→ **不加载任何策略文件**，阶段二输出 wait；阶段一**解析失败**（诊断缺失）→ 回退算法基线 `baseline_route(market_data)`，不阻断链路。LLM 输出的 `strategy_files_needed` **不可覆盖**程序路由（文档明确）。
+
+> 历史实现（已废弃）：早先只按算法字段 `channel_type` / `atr_pct` / `hl_trend_pct` 路由并叠加 `_override_channel_files` 方向覆盖，**完全未使用** `detected_patterns` 等诊断字段，导致形态类策略文件（14/15/18/19/20/21/22/24/25/27/28）不会被加载。
 
 #### 3.3.4 逐棒几何特征层（pa_features）
 

@@ -321,7 +321,8 @@ def get_pa_data(stock_identifier: str, timeframe: str = "1d") -> str:
     返回:
         包含 K 线摘要、趋势、成交量、波动率、支撑阻力等数据的 JSON 字符串。
     """
-    from agents.stock_utils import get_kline_bars, resolve_symbol
+    from agents.stock_utils import resolve_symbol
+    from services.research_data import ResearchData
 
     # 1. 解析股票代码（统一通过 DB 补全交易所后缀）
     code = resolve_symbol(stock_identifier) or stock_identifier
@@ -333,7 +334,7 @@ def get_pa_data(stock_identifier: str, timeframe: str = "1d") -> str:
 
     # 2. 获取 K 线数据
     bar_count = 100
-    bars = get_kline_bars(code, timeframe, bar_count)
+    bars = ResearchData(code).technical_bars(bar_count, timeframe)
     if not bars:
         return json.dumps({
             "error": True,

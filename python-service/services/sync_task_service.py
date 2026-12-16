@@ -6,26 +6,10 @@ from datetime import datetime
 from typing import Any, Optional
 
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 
-from shared.config import settings
-from sqlalchemy import create_engine
+from shared.database import new_session
 
 logger = logging.getLogger(__name__)
-
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
-
-
-def _session() -> Session:
-    return Session(_engine)
-
 
 def upsert_task(symbol: str, start_year: int, end_year: int) -> int:
     """创建或获取任务记录，返回 task id。
@@ -35,7 +19,7 @@ def upsert_task(symbol: str, start_year: int, end_year: int) -> int:
     - 若已存在且 status 为 SUCCESS，不重复处理，返回原 id。
     - 否则插入新记录。
     """
-    session = _session()
+    session = new_session()
     try:
         row = session.execute(
             text("""
@@ -65,7 +49,7 @@ def upsert_task(symbol: str, start_year: int, end_year: int) -> int:
 
 
 def mark_running(task_id: int) -> None:
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("UPDATE sync_task SET status = 'RUNNING', updated_at = NOW() WHERE id = :id"),
@@ -80,7 +64,7 @@ def mark_running(task_id: int) -> None:
 
 
 def mark_success(task_id: int, records_fetched: int) -> None:
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("""
@@ -99,7 +83,7 @@ def mark_success(task_id: int, records_fetched: int) -> None:
 
 
 def mark_failed(task_id: int, error_msg: str, records_fetched: int = 0) -> None:
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("""
@@ -120,7 +104,7 @@ def mark_failed(task_id: int, error_msg: str, records_fetched: int = 0) -> None:
 
 def mark_partial(task_id: int, current_year: int, records_fetched: int, error_msg: str) -> None:
     """记录部分完成（某一年失败，但之前年份已成功）。"""
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("""
@@ -141,7 +125,7 @@ def mark_partial(task_id: int, current_year: int, records_fetched: int, error_ms
 
 def update_progress(task_id: int, current_year: int, records_fetched: int) -> None:
     """更新当前进度（每完成一年调用）。"""
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("""
@@ -160,7 +144,7 @@ def update_progress(task_id: int, current_year: int, records_fetched: int) -> No
 
 
 def get_task(task_id: int) -> Optional[dict[str, Any]]:
-    session = _session()
+    session = new_session()
     try:
         row = session.execute(
             text("""
@@ -192,7 +176,7 @@ def get_task_status_by_symbols(symbols: list[str], start_year: int, end_year: in
     """查询给定股票列表的任务状态。"""
     if not symbols:
         return []
-    session = _session()
+    session = new_session()
     try:
         placeholders = ",".join(f":s{i}" for i in range(len(symbols)))
         params = {f"s{i}": s for i, s in enumerate(symbols)}

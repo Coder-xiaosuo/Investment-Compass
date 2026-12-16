@@ -4,6 +4,7 @@ import com.xiaosuo.investmentcompass.common.BaseResponse;
 import com.xiaosuo.investmentcompass.common.ResultUtils;
 import com.xiaosuo.investmentcompass.model.*;
 import com.xiaosuo.investmentcompass.service.StockService;
+import com.xiaosuo.investmentcompass.service.KlineService;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.web.bind.annotation.*;
 
@@ -23,7 +24,10 @@ public class StockController {
 
     private final StockService stockService;
 
-    public StockController(StockService stockService) {
+    private final KlineService klines;
+
+    public StockController(StockService stockService, KlineService klines) {
+        this.klines = klines;
         this.stockService = stockService;
     }
 
@@ -79,7 +83,7 @@ public class StockController {
             @RequestParam(required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate startDate,
             @RequestParam(required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate endDate,
             @RequestParam(defaultValue = "120") Integer limit) {
-        StockKlineResponse result = stockService.getKlineHistory(symbol, timeframe, startDate, endDate, limit);
+        StockKlineResponse result = klines.getKlineHistory(symbol, timeframe, startDate, endDate, limit);
         return ResultUtils.success(result);
     }
 

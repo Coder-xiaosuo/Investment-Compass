@@ -80,7 +80,7 @@ def _print_summary(meta: dict, summary: dict) -> None:
         f"HIT={verdict_count.get('HIT', 0)} MISS={verdict_count.get('MISS', 0)}"
     )
 
-    print(f"  {'avg_profit_ratio':<20}: {_pct(summary.get('avg_profit_ratio'))}")
+    print(f"  {'avg_asset_return':<20}: {_pct(summary.get('avg_profit_ratio'))}")
     print(f"  {'avg_high_ratio':<20}: {_pct(summary.get('avg_high_ratio'))}")
     print(f"  {'avg_low_ratio':<20}: {_pct(summary.get('avg_low_ratio'))}")
     print(f"  {'valuation_missing_rate':<20}: {_pct(summary.get('valuation_missing_rate'))}")
@@ -92,7 +92,7 @@ def _print_summary(meta: dict, summary: dict) -> None:
         print(
             f"    {act:<5}: count={stat.get('count', 0)}  "
             f"hit_rate={_pct(stat.get('hit_rate'))}  "
-            f"avg_profit_ratio={_pct(stat.get('avg_profit_ratio'))}"
+            f"avg_asset_return={_pct(stat.get('avg_profit_ratio'))}"
         )
 
 

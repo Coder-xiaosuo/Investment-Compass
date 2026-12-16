@@ -1,5 +1,6 @@
 package com.xiaosuo.investmentcompass.redis;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
@@ -29,6 +30,7 @@ public class RedisConfig {
      * @return 消息监听容器
      */
     @Bean
+    @ConditionalOnProperty(name = "compass.quotes.enabled", havingValue = "true", matchIfMissing = true)
     public RedisMessageListenerContainer redisMessageListenerContainer(
             RedisConnectionFactory connectionFactory,
             QuoteRedisSubscriber subscriber) {

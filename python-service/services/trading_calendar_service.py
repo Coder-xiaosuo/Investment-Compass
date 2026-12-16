@@ -40,7 +40,8 @@ _meta: dict[str, Any] = {}
 def _calendar_path() -> Path:
     from shared.config import settings
 
-    return Path(getattr(settings, "TRADING_CALENDAR_PATH", "data/trading_calendar.json"))
+    path = Path(getattr(settings, "TRADING_CALENDAR_PATH", "data/trading_calendar.json"))
+    return path if path.is_absolute() else Path(__file__).resolve().parents[1] / path
 
 
 # ── 加载 ──────────────────────────────────────────────────────────────────────
@@ -50,7 +51,7 @@ def _parse_days(raw: list[str]) -> tuple[date, ...]:
     return tuple(days)
 
 
-def load(*, force: bool = False) -> tuple[date, ...]:
+def load(*, force: bool = False, allow_refresh: bool = True) -> tuple[date, ...]:
     """加载日历（内存缓存）。文件缺失时尝试从数据源重建。
 
     Args:
@@ -70,6 +71,8 @@ def load(*, force: bool = False) -> tuple[date, ...]:
 
         path = _calendar_path()
         if not path.exists():
+            if not allow_refresh:
+                raise FileNotFoundError("缺少本地交易日历")
             logger.warning("交易日历文件不存在（%s），尝试从数据源重建", path)
             refresh_from_source()
 

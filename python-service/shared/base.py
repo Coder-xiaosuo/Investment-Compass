@@ -128,7 +128,6 @@ class DataSource(ABC):
 
     已知实现：
     - TradingViewSource：当前主力实现。
-    - MT5Source：占位桩实现 (stub)。
     """
 
     @abstractmethod

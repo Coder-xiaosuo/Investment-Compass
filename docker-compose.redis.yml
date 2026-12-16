@@ -1,0 +1,29 @@
+services:
+  redis:
+    # redis-stack-server（非普通 redis）：checkpointer 依赖 RedisJSON + RediSearch
+    # 已验证版本：Redis 7.4.7 + ReJSON 2.8.9 / search 2.10.20
+    # 若所在网络无法直连 Docker Hub，可先从镜像源拉取后打回原名：
+    #   docker pull docker.m.daocloud.io/redis/redis-stack-server:latest
+    #   docker tag  docker.m.daocloud.io/redis/redis-stack-server:latest redis/redis-stack-server:latest
+    image: redis/redis-stack-server:latest
+    container_name: investment-compass-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    environment:
+      TZ: Asia/Shanghai
+      # RedisJSON + RediSearch 为 redis-stack 内建；开启 AOF 保证
+      # HITL checkpointer 线程状态在重启后不丢（默认 appendonly no）
+      REDIS_ARGS: --appendonly yes --appendfsync everysec
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+volumes:
+  redis-data:
+    name: investment-compass-redis-data

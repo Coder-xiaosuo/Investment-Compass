@@ -1,3 +1,4 @@
+import type { HistoryControl } from '@/hooks/useConversationHistory'
 import { useRef, useState, useEffect } from 'react'
 import type { AppMode, Citation, Conversation, ChatMessage, Decision, DecisionCardData, MainTab, SourceTab, StreamDisplay } from '@/types'
 import type { CardType } from '@/lib/cardPrompts'
@@ -39,6 +40,7 @@ interface AppLayoutProps {
   /** 侧栏会话操作：归档 / 删除 */
   onArchiveConversation: (id: string) => void
   onDeleteConversation: (id: string) => void
+  history: HistoryControl
   messages: ChatMessage[]
   streaming: StreamDisplay | null
   onSendMessage: (content: string) => void
@@ -80,6 +82,7 @@ export function AppLayout({
   onNewConversation,
   onArchiveConversation,
   onDeleteConversation,
+  history,
   messages,
   streaming,
   onSendMessage,
@@ -165,12 +168,12 @@ export function AppLayout({
             onPanelToggle={onPanelToggle}
             conversationTitle={selectedConv?.title ?? null}
             conversationId={selectedConversationId}
+            history={history}
             messages={messages}
             streaming={streaming}
             onSendMessage={onSendMessage}
             onStopStream={onStopStream}
             onResume={onResume}
-            latestCardData={latestCardData}
             onAiAnalyze={onAiAnalyze}
             onOpenSource={onOpenSource}
           />
@@ -206,7 +209,6 @@ export function AppLayout({
             >
               {mode === 'analysis' ? (
                 <RightPanel
-                  mode={mode}
                   cardData={latestCardData}
                   profile={profile}
                   profileLoading={profileLoading}

@@ -1,4 +1,4 @@
-const TEXT = 'Trading with TuanTuan'
+const TEXT = 'Investment Compass'
 
 export function WelcomeCard() {
   return (

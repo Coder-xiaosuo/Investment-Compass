@@ -32,7 +32,15 @@ export function WatchlistPanel({ selectedSymbol, onSelect }: WatchlistPanelProps
   const [internalSelected, setInternalSelected] = useState<string | null>(null)
   const activeSymbol = selectedSymbol ?? internalSelected
 
+  const [revision, setRevision] = useState(0)
   useEffect(() => {
+    const refresh = () => setRevision(v => v + 1)
+    window.addEventListener('watchlist-changed', refresh)
+    return () => window.removeEventListener('watchlist-changed', refresh)
+  }, [])
+
+  useEffect(() => {
+    setError(false)
     let cancelled = false
     fetch('/api/watchlist/list')
       .then((r) => r.json())
@@ -50,7 +58,7 @@ export function WatchlistPanel({ selectedSymbol, onSelect }: WatchlistPanelProps
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [revision])
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -77,7 +85,7 @@ export function WatchlistPanel({ selectedSymbol, onSelect }: WatchlistPanelProps
           <div className="flex flex-col items-center justify-center px-4 py-10 text-center">
             <Star className="mb-2 h-5 w-5 text-[var(--color-text-placeholder)]" />
             <p className="text-sm text-[var(--color-text-primary)]">暂无自选股</p>
-            <p className="mt-1 text-sm text-[var(--color-text-tertiary)]">后续支持添加自选股票</p>
+            <p className="mt-1 text-sm text-[var(--color-text-tertiary)]">可在对话中添加自选股</p>
           </div>
         ) : (
           <div className="flex flex-col gap-0.5">
@@ -109,7 +117,7 @@ export function WatchlistPanel({ selectedSymbol, onSelect }: WatchlistPanelProps
                       {item.symbolName || item.symbol}
                     </p>
                     <p className="truncate text-sm text-[var(--color-text-tertiary)]">
-                      {item.symbol}
+                      {item.symbol} · {item.groupName}
                     </p>
                   </div>
                   <div className="ml-2 shrink-0 text-right">

@@ -4,7 +4,6 @@
 
 - 每日收盘后（默认 17:30）全量增量同步行情（东财主源，断路器自动切新浪）
 - 每日定时（默认 17:00）同步全市场资讯/快讯/研报
-- 同步完成后通过飞书推送结果与失败告警
 
 配置（config/settings.json 的 ``scheduler`` 段）：
     enabled          是否启用（默认 true）
@@ -54,20 +53,10 @@ def _load_scheduler_config() -> dict[str, Any]:
     return cfg
 
 
-def _notify(text: str) -> None:
-    """推送飞书文本消息（未启用/失败静默）。"""
-    try:
-        from services.feishu_notifier import get_feishu_notifier
-
-        get_feishu_notifier().send_text(text)
-    except Exception as exc:  # pragma: no cover - 通知失败不影响同步结果
-        logger.warning("飞书告警发送异常: %s", exc)
-
-
 # ── Job 实现 ──────────────────────────────────────────────────────────────────
 
 def _market_sync_job() -> None:
-    """收盘行情全量增量同步 + 飞书结果/失败告警。"""
+    """收盘行情全量增量同步。"""
     from services import stock_metadata_service as sms
     from services import sync_service as sync_svc
     from services.source_circuit_breaker import get_source_breaker
@@ -75,7 +64,6 @@ def _market_sync_job() -> None:
     symbols = [s["symbol"] for s in sms.list_all_symbols()]
     if not symbols:
         logger.warning("定时行情同步：stock_metadata 为空，跳过")
-        _notify("【数据中台】定时行情同步跳过：股票列表为空")
         return
 
     breaker = get_source_breaker()
@@ -96,11 +84,11 @@ def _market_sync_job() -> None:
         logger.warning("行情同步完成但有失败: %d/%d", len(errors), len(symbols))
     else:
         logger.info("行情同步全部成功: %d 只", len(symbols))
-    _notify("\n".join(lines))
+    logger.info("\n".join(lines))
 
 
 def _news_sync_job() -> None:
-    """全市场资讯/快讯/研报定时同步 + 飞书结果通知。"""
+    """全市场资讯/快讯/研报定时同步。"""
     from services import news_service as news_svc
 
     try:
@@ -108,10 +96,8 @@ def _news_sync_job() -> None:
         total = sum(stats.values()) if stats else 0
         detail = " · ".join(f"{k}={v}" for k, v in (stats or {}).items())
         logger.info("资讯同步完成: total=%d (%s)", total, detail)
-        _notify(f"【数据中台】资讯同步完成：共 {total} 条（{detail or '无'}）")
     except Exception as exc:
         logger.error("资讯同步异常: %s", exc)
-        _notify(f"【数据中台】资讯同步异常：{exc}")
 
 
 # ── 生命周期 ──────────────────────────────────────────────────────────────────

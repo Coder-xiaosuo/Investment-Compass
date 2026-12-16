@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import type { AppMode, ChatMessage, DecisionCardData, SourceTab, Todo, TodoStatus } from '@/types'
+import type { ChatMessage, DecisionCardData, SourceTab, Todo, TodoStatus } from '@/types'
 import { DecisionCard } from '@/components/decision/DecisionCard'
 import { InvestmentProfile } from '@/components/style/InvestmentProfile'
 import { ContextUsage } from '@/components/panel/ContextUsage'
@@ -9,7 +9,6 @@ import { cn } from '@/lib/utils'
 import { ExternalLink, Loader2, Plus, X } from 'lucide-react'
 
 interface RightPanelProps {
-  mode: AppMode
   cardData: DecisionCardData | null
   /** 投资画像（分析模式右侧栏「投资画像」模块数据） */
   profile: RadarProfile | null
@@ -42,317 +41,241 @@ const ALL_TABS: { key: AnalysisTab; label: string }[] = [
   { key: 'summary', label: '任务摘要' },
 ]
 
-export function RightPanel({ mode, cardData, profile, profileLoading, onStartQuiz, onRetakeQuiz, preferences, messages, conversationTokenCount, contextTokens, todos, sourceTabs, activeSourceId, onSelectSourceTab, onCloseSourceTab }: RightPanelProps) {
+export function RightPanel({ cardData, profile, profileLoading, onStartQuiz, onRetakeQuiz, preferences, messages, conversationTokenCount, contextTokens, todos, sourceTabs, activeSourceId, onSelectSourceTab, onCloseSourceTab }: RightPanelProps) {
   // 浏览器式 Tab：可关闭、可恢复（＋菜单）
   const [openTabs, setOpenTabs] = useState<AnalysisTab[]>(['profile', 'summary'])
   const [activeTab, setActiveTab] = useState<AnalysisTab | 'source' | null>('summary')
   const [closedTabs, setClosedTabs] = useState<AnalysisTab[]>([])
   const [menuOpen, setMenuOpen] = useState(false)
 
-  if (mode === 'analysis') {
-    const closeTab = (key: AnalysisTab) => {
-      // 任务摘要为默认主页，不可关闭
-      if (key === 'summary') return
-      setClosedTabs((prev) => (prev.includes(key) ? prev : [...prev, key]))
-      setOpenTabs((prev) => {
-        const next = prev.filter((t) => t !== key)
-        if (activeTab === key) setActiveTab(next[next.length - 1] ?? null)
-        return next
-      })
+  const closeTab = (key: AnalysisTab) => {
+    // 任务摘要为默认主页，不可关闭
+    if (key === 'summary') return
+    setClosedTabs((prev) => (prev.includes(key) ? prev : [...prev, key]))
+    setOpenTabs((prev) => {
+      const next = prev.filter((t) => t !== key)
+      if (activeTab === key) setActiveTab(next[next.length - 1] ?? null)
+      return next
+    })
+  }
+  const restoreTab = (key: AnalysisTab) => {
+    setClosedTabs((prev) => prev.filter((t) => t !== key))
+    setOpenTabs((prev) => (prev.includes(key) ? prev : [...prev, key]))
+    setActiveTab(key)
+    setMenuOpen(false)
+  }
+  // 关闭来源 tab：移除由 App 层处理（含 activeSourceId 回退）；这里只同步内部视图状态
+  const closeSourceTab = (id: string) => {
+    onCloseSourceTab(id)
+    if (activeSourceId === id) {
+      // 若仍有剩余来源，activeSourceId 由 App 层回退到最后一项；
+      // 无剩余来源则回退到任务摘要（内部 activeTab 状态）
+      const next = sourceTabs.filter((t) => t.id !== id)
+      if (next.length === 0) setActiveTab('summary')
     }
-    const restoreTab = (key: AnalysisTab) => {
-      setClosedTabs((prev) => prev.filter((t) => t !== key))
-      setOpenTabs((prev) => (prev.includes(key) ? prev : [...prev, key]))
-      setActiveTab(key)
-      setMenuOpen(false)
-    }
-    // 关闭来源 tab：移除由 App 层处理（含 activeSourceId 回退）；这里只同步内部视图状态
-    const closeSourceTab = (id: string) => {
-      onCloseSourceTab(id)
-      if (activeSourceId === id) {
-        // 若仍有剩余来源，activeSourceId 由 App 层回退到最后一项；
-        // 无剩余来源则回退到任务摘要（内部 activeTab 状态）
-        const next = sourceTabs.filter((t) => t.id !== id)
-        if (next.length === 0) setActiveTab('summary')
-      }
-    }
-    /** 当前激活的来源 tab（活跃来源视图且存在时非空） */
-    const activeSource = activeTab === 'source' ? sourceTabs.find((t) => t.id === activeSourceId) ?? null : null
+  }
+  /** 当前激活的来源 tab（活跃来源视图且存在时非空） */
+  const activeSource = activeTab === 'source' ? sourceTabs.find((t) => t.id === activeSourceId) ?? null : null
 
-    return (
-      <div className="flex h-full w-full flex-col select-none">
-        {/* 浏览器式 Tab 栏：可关闭 + ＋恢复 + 来源 tab（可关闭） */}
-        <nav className="flex h-11 shrink-0 items-center gap-0.5 border-b border-[var(--color-border)] pl-2 pr-1">
-          <div className="flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto scrollbar-hide">
-            {openTabs.map((t) => {
-              const def = ALL_TABS.find((d) => d.key === t)!
-              return (
-                <div
-                  key={t}
-                  onClick={() => setActiveTab(t)}
-                  className={cn(
-                    'group flex h-full shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md px-3 text-xs transition-colors',
-                    activeTab === t
-                      ? 'bg-[var(--color-bg-subtle)] font-medium text-[var(--color-text-primary)]'
-                      : 'text-[var(--color-text-tertiary)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-secondary)]',
-                  )}
-                >
-                  <span>{def.label}</span>
-                  {/* 任务摘要为默认主页，不提供关闭入口 */}
-                  {t !== 'summary' && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        closeTab(t)
-                      }}
-                      className="flex h-4 w-4 items-center justify-center rounded text-[var(--color-text-tertiary)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--color-bg-sidebar-hover)] hover:text-[var(--color-text-secondary)]"
-                      title={`关闭 ${def.label}`}
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  )}
-                </div>
-              )
-            })}
-
-            {/* 来源内嵌 Tab（动态，可关闭） */}
-            {sourceTabs.map((tab) => (
+  return (
+    <div className="flex h-full w-full flex-col select-none">
+      {/* 浏览器式 Tab 栏：可关闭 + ＋恢复 + 来源 tab（可关闭） */}
+      <nav className="flex h-11 shrink-0 items-center gap-0.5 border-b border-[var(--color-border)] pl-2 pr-1">
+        <div className="flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto scrollbar-hide">
+          {openTabs.map((t) => {
+            const def = ALL_TABS.find((d) => d.key === t)!
+            return (
               <div
-                key={tab.id}
-                onClick={() => {
-                  onSelectSourceTab(tab.id)
-                  setActiveTab('source')
-                }}
+                key={t}
+                onClick={() => setActiveTab(t)}
                 className={cn(
                   'group flex h-full shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md px-3 text-xs transition-colors',
-                  activeTab === 'source' && activeSourceId === tab.id
+                  activeTab === t
                     ? 'bg-[var(--color-bg-subtle)] font-medium text-[var(--color-text-primary)]'
                     : 'text-[var(--color-text-tertiary)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-secondary)]',
                 )}
-                title={tab.url}
               >
-                <span className="max-w-24 truncate">{tab.title}</span>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    closeSourceTab(tab.id)
-                  }}
-                  className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--color-text-tertiary)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--color-bg-sidebar-hover)] hover:text-[var(--color-text-secondary)]"
-                  title="关闭来源"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
-          </div>
-
-          {/* ＋：恢复已关闭 Tab */}
-          <div className="relative shrink-0">
-            <button
-              onClick={() => setMenuOpen((v) => !v)}
-              className="flex h-7 w-7 items-center justify-center rounded text-[var(--color-text-tertiary)] hover:bg-[var(--color-bg-sidebar-hover)] hover:text-[var(--color-text-secondary)] transition-colors"
-              title="恢复已关闭的 Tab"
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </button>
-            {menuOpen && (
-              <div className="absolute right-0 top-7 z-20 w-32 rounded-lg border border-[var(--color-border)] bg-white p-1 shadow-lg">
-                {closedTabs.length === 0 ? (
-                  <p className="px-2 py-1.5 text-xs text-[var(--color-text-placeholder)]">暂无已关闭 Tab</p>
-                ) : (
-                  closedTabs.map((key) => {
-                    const def = ALL_TABS.find((d) => d.key === key)!
-                    return (
-                      <button
-                        key={key}
-                        onClick={() => restoreTab(key)}
-                        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-subtle)]"
-                      >
-                        <Plus className="h-3 w-3" />
-                        {def.label}
-                      </button>
-                    )
-                  })
+                <span>{def.label}</span>
+                {/* 任务摘要为默认主页，不提供关闭入口 */}
+                {t !== 'summary' && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      closeTab(t)
+                    }}
+                    className="flex h-4 w-4 items-center justify-center rounded text-[var(--color-text-tertiary)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--color-bg-sidebar-hover)] hover:text-[var(--color-text-secondary)]"
+                    title={`关闭 ${def.label}`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
                 )}
+              </div>
+            )
+          })}
+
+          {/* 来源内嵌 Tab（动态，可关闭） */}
+          {sourceTabs.map((tab) => (
+            <div
+              key={tab.id}
+              onClick={() => {
+                onSelectSourceTab(tab.id)
+                setActiveTab('source')
+              }}
+              className={cn(
+                'group flex h-full shrink-0 cursor-pointer items-center gap-1.5 rounded-t-md px-3 text-xs transition-colors',
+                activeTab === 'source' && activeSourceId === tab.id
+                  ? 'bg-[var(--color-bg-subtle)] font-medium text-[var(--color-text-primary)]'
+                  : 'text-[var(--color-text-tertiary)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-secondary)]',
+              )}
+              title={tab.url}
+            >
+              <span className="max-w-24 truncate">{tab.title}</span>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation()
+                  closeSourceTab(tab.id)
+                }}
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--color-text-tertiary)] opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--color-bg-sidebar-hover)] hover:text-[var(--color-text-secondary)]"
+                title="关闭来源"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {/* ＋：恢复已关闭 Tab */}
+        <div className="relative shrink-0">
+          <button
+            onClick={() => setMenuOpen((v) => !v)}
+            className="flex h-7 w-7 items-center justify-center rounded text-[var(--color-text-tertiary)] hover:bg-[var(--color-bg-sidebar-hover)] hover:text-[var(--color-text-secondary)] transition-colors"
+            title="恢复已关闭的 Tab"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+          {menuOpen && (
+            <div className="absolute right-0 top-7 z-20 w-32 rounded-lg border border-[var(--color-border)] bg-white p-1 shadow-lg">
+              {closedTabs.length === 0 ? (
+                <p className="px-2 py-1.5 text-xs text-[var(--color-text-placeholder)]">暂无已关闭 Tab</p>
+              ) : (
+                closedTabs.map((key) => {
+                  const def = ALL_TABS.find((d) => d.key === key)!
+                  return (
+                    <button
+                      key={key}
+                      onClick={() => restoreTab(key)}
+                      className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-subtle)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      {def.label}
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          )}
+        </div>
+      </nav>
+
+      {/* Tab 内容区 */}
+      {activeSource ? (
+        <SourceEmbed tab={activeSource} />
+      ) : activeTab === null ? (
+        <div className="flex flex-1 flex-col items-center justify-center px-4 text-center text-xs text-[var(--color-text-tertiary)]">
+          <p>所有 Tab 已关闭</p>
+          <p className="mt-1">点击右上角 ＋ 恢复</p>
+        </div>
+      ) : activeTab === 'profile' ? (
+        <InvestmentProfile
+          profile={profile}
+          loading={profileLoading}
+          onStartQuiz={onStartQuiz}
+          onRetakeQuiz={onRetakeQuiz}
+          preferences={preferences}
+        />
+      ) : (
+        /* 任务摘要：待办 / 上下文 / 决策 均分高度，灰色分隔线 */
+        <div className="flex min-h-0 flex-1 flex-col">
+          {/* 待办 */}
+          <div className="flex min-h-0 flex-1 flex-col border-b border-[var(--color-border)]">
+            <div className="shrink-0 flex items-center justify-between px-4 py-2">
+              <span className="text-xs font-medium text-[var(--color-text-primary)]">待办</span>
+              <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 text-xs text-[var(--color-accent)]">
+                Agent
+              </span>
+            </div>
+            {todos && todos.length > 0 ? (
+              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-3">
+                {/* 完成进度 */}
+                <div className="mb-2 flex items-center gap-2">
+                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--color-bg-hover)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--color-accent)] transition-all duration-300"
+                      style={{ width: `${donePct(todos)}%` }}
+                    />
+                  </div>
+                  <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
+                    {todos.filter((t) => t.status === 'completed').length}/{todos.length}
+                  </span>
+                </div>
+                {/* 列表 */}
+                <ul className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+                  {todos.map((t, i) => (
+                    <li key={i} className="flex items-start gap-2 text-xs leading-snug">
+                      <TodoIcon status={t.status} />
+                      <span
+                        className={cn(
+                          'min-w-0 flex-1 break-words',
+                          t.status === 'completed'
+                            ? 'text-[var(--color-text-tertiary)] line-through'
+                            : 'text-[var(--color-text-primary)]',
+                        )}
+                      >
+                        {t.content}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-4 text-center">
+                <div className="rounded-full bg-[var(--color-bg-subtle)] p-2.5 mb-2">
+                  <svg className="h-4 w-4 text-[var(--color-text-tertiary)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M6 6h12M6 12h12M6 18h12" />
+                  </svg>
+                </div>
+                <p className="text-xs text-[var(--color-text-tertiary)]">
+                  任务规划 Agent 将在此<br />生成待办列表
+                </p>
+                <p className="mt-1 text-xs text-[var(--color-text-placeholder)]">
+                  LangChain TODO List Middleware
+                </p>
               </div>
             )}
           </div>
-        </nav>
 
-        {/* Tab 内容区 */}
-        {activeSource ? (
-          <SourceEmbed tab={activeSource} />
-        ) : activeTab === null ? (
-          <div className="flex flex-1 flex-col items-center justify-center px-4 text-center text-xs text-[var(--color-text-tertiary)]">
-            <p>所有 Tab 已关闭</p>
-            <p className="mt-1">点击右上角 ＋ 恢复</p>
-          </div>
-        ) : activeTab === 'profile' ? (
-          <InvestmentProfile
-            profile={profile}
-            loading={profileLoading}
-            onStartQuiz={onStartQuiz}
-            onRetakeQuiz={onRetakeQuiz}
-            preferences={preferences}
+          {/* 上下文：token 用量 */}
+          <ContextUsage
+            messages={messages}
+            conversationTokenCount={conversationTokenCount}
+            contextTokens={contextTokens}
           />
-        ) : (
-          /* 任务摘要：待办 / 上下文 / 决策 均分高度，灰色分隔线 */
+
+          {/* 决策：完整卡片 */}
           <div className="flex min-h-0 flex-1 flex-col">
-            {/* 待办 */}
-            <div className="flex min-h-0 flex-1 flex-col border-b border-[var(--color-border)]">
-              <div className="shrink-0 flex items-center justify-between px-4 py-2">
-                <span className="text-xs font-medium text-[var(--color-text-primary)]">待办</span>
-                <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 text-xs text-[var(--color-accent)]">
-                  Agent
-                </span>
-              </div>
-              {todos && todos.length > 0 ? (
-                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-3">
-                  {/* 完成进度 */}
-                  <div className="mb-2 flex items-center gap-2">
-                    <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--color-bg-hover)]">
-                      <div
-                        className="h-full rounded-full bg-[var(--color-accent)] transition-all duration-300"
-                        style={{ width: `${donePct(todos)}%` }}
-                      />
-                    </div>
-                    <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
-                      {todos.filter((t) => t.status === 'completed').length}/{todos.length}
-                    </span>
-                  </div>
-                  {/* 列表 */}
-                  <ul className="min-h-0 flex-1 space-y-1 overflow-y-auto">
-                    {todos.map((t, i) => (
-                      <li key={i} className="flex items-start gap-2 text-xs leading-snug">
-                        <TodoIcon status={t.status} />
-                        <span
-                          className={cn(
-                            'min-w-0 flex-1 break-words',
-                            t.status === 'completed'
-                              ? 'text-[var(--color-text-tertiary)] line-through'
-                              : 'text-[var(--color-text-primary)]',
-                          )}
-                        >
-                          {t.content}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : (
-                <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-4 pb-4 text-center">
-                  <div className="rounded-full bg-[var(--color-bg-subtle)] p-2.5 mb-2">
-                    <svg className="h-4 w-4 text-[var(--color-text-tertiary)]" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M6 6h12M6 12h12M6 18h12" />
-                    </svg>
-                  </div>
-                  <p className="text-xs text-[var(--color-text-tertiary)]">
-                    任务规划 Agent 将在此<br />生成待办列表
-                  </p>
-                  <p className="mt-1 text-xs text-[var(--color-text-placeholder)]">
-                    LangChain TODO List Middleware
-                  </p>
-                </div>
-              )}
-            </div>
-
-            {/* 上下文：token 用量 */}
-            <ContextUsage
-              messages={messages}
-              conversationTokenCount={conversationTokenCount}
-              contextTokens={contextTokens}
-            />
-
-            {/* 决策：完整卡片 */}
-            <div className="flex min-h-0 flex-1 flex-col">
-              <div className="shrink-0 flex items-center gap-1.5 px-4 py-2">
-                <span className="text-xs font-medium text-[var(--color-text-primary)]">决策</span>
-                <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 text-xs text-[var(--color-accent)]">
-                  分析仅供参考
-                </span>
-              </div>
-              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-                <DecisionCard data={cardData} />
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    )
-  }
-
-  return (
-    <aside className="flex h-full w-full flex-col select-none">
-      {/* 实时行情 */}
-      <div className="flex flex-col border-b border-[var(--color-border)]">
-        <div className="flex items-center justify-between px-4 py-2">
-          <span className="text-xs font-medium text-[var(--color-text-primary)]">
-            实时行情
-          </span>
-          <span className="text-xs text-[var(--color-text-tertiary)]">
-            延时 • 模拟
-          </span>
-        </div>
-
-        <div className="px-4 pb-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-base font-medium text-[var(--color-text-primary)]">
-                请选择股票
-              </p>
-              <p className="text-xs text-[var(--color-text-tertiary)] mt-0.5">
-                在对话或搜索中选择
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-3 rounded-lg bg-[var(--color-bg-subtle)] p-3">
-            <div className="flex items-baseline gap-2">
-              <span className="text-2xl font-semibold text-[var(--color-text-tertiary)]">
-                ---
-              </span>
-              <span className="text-xs text-[var(--color-text-tertiary)]">
-                --%
+            <div className="shrink-0 flex items-center gap-1.5 px-4 py-2">
+              <span className="text-xs font-medium text-[var(--color-text-primary)]">决策</span>
+              <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 text-xs text-[var(--color-accent)]">
+                分析仅供参考
               </span>
             </div>
-            <div className="mt-2 grid grid-cols-4 gap-2 text-xs text-[var(--color-text-tertiary)]">
-              <div>
-                <span className="block">开</span>
-                <span className="block mt-0.5 font-medium text-[var(--color-text-secondary)]">--</span>
-              </div>
-              <div>
-                <span className="block">高</span>
-                <span className="block mt-0.5 font-medium text-[var(--color-text-secondary)]">--</span>
-              </div>
-              <div>
-                <span className="block">低</span>
-                <span className="block mt-0.5 font-medium text-[var(--color-text-secondary)]">--</span>
-              </div>
-              <div>
-                <span className="block">昨收</span>
-                <span className="block mt-0.5 font-medium text-[var(--color-text-secondary)]">--</span>
-              </div>
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+              <DecisionCard data={cardData} />
             </div>
           </div>
         </div>
-      </div>
-
-      {/* AI 交易决策 */}
-      <div className="flex flex-col flex-1">
-        <div className="flex items-center gap-1.5 px-4 py-3">
-          <span className="text-xs font-medium text-[var(--color-text-primary)]">
-            AI 交易决策
-          </span>
-          <span className="rounded bg-[var(--color-accent-soft)] px-1.5 py-0.5 text-xs text-[var(--color-accent)]">
-            分析仅供参考
-          </span>
-        </div>
-
-        <div className="flex flex-col flex-1 overflow-y-auto">
-          <DecisionCard data={cardData} />
-        </div>
-      </div>
-    </aside>
+      )}
+    </div>
   )
 }
 

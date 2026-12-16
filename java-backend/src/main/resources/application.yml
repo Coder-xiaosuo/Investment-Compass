@@ -18,7 +18,7 @@ spring:
           min-idle: 1
 
   datasource:
-    url: jdbc:mysql://localhost:3306/investment_compass?useUnicode=true&characterEncoding=UTF-8&useSSL=false&serverTimezone=Asia/Shanghai
+    url: jdbc:mysql://127.0.0.1:3307/investment_compass?useUnicode=true&characterEncoding=UTF-8&useSSL=false&serverTimezone=Asia/Shanghai
     username: root
     password:
     driver-class-name: com.mysql.cj.jdbc.Driver
@@ -30,6 +30,7 @@ spring:
       connection-timeout: 30000
 
 server:
+  address: 127.0.0.1
   port: 8879
   servlet:
     context-path: /api

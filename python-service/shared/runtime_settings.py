@@ -11,15 +11,11 @@ SETTINGS_PATH = os.path.join(_SCRIPT_DIR, "config", "settings.json")
 
 SENSITIVE_FIELDS = [
     ("provider", "api_key"),
-    ("feishu", "webhook_url"),
-    ("feishu", "secret"),
-    ("feishu", "app_secret"),
-    ("pushplus", "token"),
     ("tushare", "token"),
     ("qwen", "api_key"),
 ]
 
-_TOP_LEVEL_SECTIONS = ["provider", "general", "feishu", "tushare", "pushplus", "scheduler"]
+_TOP_LEVEL_SECTIONS = ["provider", "general", "tushare", "scheduler"]
 
 
 class RuntimeSettings:

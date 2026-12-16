@@ -8,8 +8,8 @@ export interface KlineBar {
   high: number
   low: number
   close: number
-  volume: number
-  amount: number
+  volume: number | null
+  amount: number | null
   pct_chg: number | null
   closed: number | null
   volume_ratio: number | null
@@ -60,9 +60,9 @@ export interface MAConfig {
 export interface StockQuote {
   symbol: string
   tradeDate: string
-  close: number
-  changePct: number
-  preClose: number
+  close: number | null
+  changePct: number | null
+  preClose: number | null
 }
 
 /** 个股详情聚合（Java `/api/stock/detail/{symbol}`，返回 camelCase） */

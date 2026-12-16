@@ -1,8 +1,6 @@
 # Investment Compass 后端 API 全量参考文档
 
-> 本文档基于代码实际核查，覆盖 **Java（:8879）+ Python（:8002）** 两个后端的全部 REST 接口、WebSocket 行情通道与 SSE 流式协议，用于前端联调与后端维护。
->
-> 统计：REST **44** 个（Java 17 / Python 27）+ WebSocket **1** 个 + SSE 事件协议 **1** 套。
+> 本文档记录前端联调常用的 Java 和 Python 接口。Python 共注册 40 个 HTTP 操作，实时定义见 [OpenAPI](http://127.0.0.1:8002/docs)。本轮变更与验证范围见[重启验收](p0-acceptance.md)。
 
 ---
 
@@ -13,6 +11,7 @@
 ```
 前端 (Vite :5173)
    │  Vite Proxy 按路径前缀分流
+   ├── /api/stock/init-metadata                                         → Python (FastAPI :8002)
    ├── /api/stock/*  /api/market/*  /api/watchlist/*  /api/monitor/*   → Java  (Spring Boot :8879, context-path=/api)
    └── /api/* (其余)                                                    → Python (FastAPI :8002)
    └── /ws/quote (WebSocket，不走 proxy 时直连 Java :8879)
@@ -33,18 +32,9 @@
 | `404` | 资源不存在（仅 Python 会话类接口使用） |
 | HTTP 500 | 未捕获异常（Python 全局 handler 返回 `code=-1`） |
 
-### 0.3 ⚠️ 端口一致性（联调前置）
+### 0.3 本地端口
 
-| 位置 | 端口 |
-|---|---|
-| `python-service/main.py` 底部硬编码 | **8002** |
-| `frontend/vite.config.ts` proxy | **8002** |
-| `python-service/start.sh` 默认 `PORT` | **8000**（`PORT` 环境变量可覆盖） |
-| `python-service/.env` | `PORT=8000` |
-
-> **结论**：仅当 `python main.py` 或 `PORT=8002 ./start.sh` 启动时前端可连通；按 `start.sh` 默认启动（8000）则前端 proxy（8002）连不上。**统一端口是联调第一前置项。**
-
----
+开发脚本和 Vite 代理使用 Python 8002、Java 8879、前端 5173。MySQL 映射到本机 3307，Redis Stack 使用 6379。
 
 ## 1. Java 后端（Spring Boot，:8879，context-path=`/api`）
 
@@ -93,9 +83,9 @@
 
 | 接口 | 方法 | 请求体/参数 | 返回 data |
 |---|---|---|---|
-| `/api/watchlist/list` | GET | - | `[{id, symbol, groupName, sortOrder, note, createdAt, updatedAt}]` |
-| `/api/watchlist/add` | POST | `{symbol, groupName}` | 新增记录 |
-| `/api/watchlist/remove` | POST | `{symbol, groupName}` | `true` |
+| `/api/watchlist/list` | GET | - | `[{id, symbol, symbolName, groupName, sortOrder, note, close, changePct, tradeDate}]` |
+| `/api/watchlist/add` | POST | `{symbol, groupName?}` | 返回新增或已存在的记录，省略分组时取默认组 |
+| `/api/watchlist/remove` | POST | `{symbol, groupName?}` | 只移除指定组，省略分组时取默认组。找不到返回 `false` |
 | `/api/watchlist/reorder` | POST | `{items: [{id, sortOrder}]}` | `null` |
 
 ### 1.3 大盘行情 `/market/*`（[MarketBoardController](../java-backend/src/main/java/com/xiaosuo/investmentcompass/controller/MarketBoardController.java)）
@@ -139,6 +129,10 @@
 ## 2. Python 后端（FastAPI，:8002）
 
 ### 2.1 健康检查
+
+#### GET `/ready`
+
+探测 MySQL 基线表、RedisJSON、RediSearch、Java 自选股列表及模型密钥配置状态。返回 `mysql`、`redis_stack`、`java`、`model_configured`。任一检查失败返回 HTTP 503。模型额度和真实生成由 `scripts/check_runtime.py --model` 另行验证。
 
 #### GET `/health`
 `data`：`{service: "finagentos-python", status: "ok", version: "0.2.0"}`
@@ -206,11 +200,9 @@
 #### 消息
 | 接口 | 方法 | 参数/请求体 | 返回 data |
 |---|---|---|---|
-| `/api/chat/conversation/{conv_id}/message` | GET | `page=1`、`pageSize=30`（≤100） | `{items, page, page_size, total}`；消息含 `card_data`（JSON） |
-| `/api/chat/conversation/{conv_id}/message` | POST | `{content, content_type="text"}` | `{user_message, assistant_message}`（非流式） |
-| `/api/chat/conversation/{conv_id}/message/stream` | POST | 同上 | **SSE** 流式（协议见 §3） |
+| `/api/chat/conversation/{conv_id}/message` | GET | `before?`、`pageSize=50`（≤100），兼容旧参数 `page` | `{items, page, page_size, total, has_more, next_before}`；消息含 `card_data`（JSON） |
+| `/api/chat/conversation/{conv_id}/message/stream` | POST | `{content}` | **SSE** 流式（协议见 §3） |
 | `/api/chat/{conversation_id}/resume` | POST | `{decisions: [{type: "approve"\|"reject"\|"respond", message?}]}` | **SSE** 续流（HITL） |
-| `/api/chat/message` | POST | `{content, title?}` | 创建会话并发送 |
 
 消息字段：`{id, conversation_id, role, content, content_type, card_data, token_count, sequence, parent_id, tool_name, tool_result, created_at}`
 
@@ -227,19 +219,16 @@
 #### POST `/api/news/sync`
 请求体：`{symbols: ["600519"]}`（可空）。触发全量资讯同步（财联社/东财/研报/个股新闻）。`data`：`{source: count, ...}`
 
-### 2.8 演示级数据源 `/api/demo/*`（DEMO 标注）
+### 2.8 历史财务与估值
 
-> 本组接口为**演示级实现**（代码注释标注 DEMO），供前端技术面数据看板开发联调；生产环境需替换/校验数据源（[services/demo_flow_service.py](../python-service/services/demo_flow_service.py)）。
+`GET /api/financial/abstract`、`GET /api/financial/report` 和 `GET /api/valuation` 接收 `symbol` 及可选的 `as_of=YYYY-MM-DD`。指定日期后仅访问本地历史记录。财报查询可加 `strict=true`，仅返回当时已经采集到本地的版本。
 
-#### GET `/api/demo/fundflow` — 个股资金流向（DEMO）
-参数：`symbol`（必填）、`days=10`（1-30）。
-- 主源东财逐日序列 → `mode:"daily"`，`daily:[{date, main_net, super_net, large_net, medium_net, small_net, main_net_pct}]` + `summary:{3d, 5d, 10d}`
-- 失败回退同花顺当日快照 → `mode:"snapshot"`，`snapshot:{name, price, change_pct, turnover, inflow, outflow, net, amount}`
-- 双源失败 → `data.error=true`
+| GET 接口 | 参数 | 返回内容 |
+|---|---|---|
+| `/api/financial/versions` | `symbol`、`report_date`，可选 `as_of`、`strict` | `versions` 按可用时间倒序排列，含来源、披露、修订、本地记录时间、摘要和可选原文链接 |
+| `/api/financial/quality` | `symbol` | 本地报告期列表 `periods`、统计 `counts` 和待核对项 `issues`，无回填写入 |
 
-#### GET `/api/demo/shareholders` — 股东户数历史（DEMO）
-参数：`symbol`（必填）。
-`data`：`{symbol, rows:[{date, count, change, change_pct}]}`（最近 20 期）
+日期采用 YYYY-MM-DD。详见[时点规则与回填](p0-acceptance.md)。
 
 ---
 
@@ -255,7 +244,7 @@
 | `subagent_result` | `subagent`、`task_id`、`result` | 结构化结果（含 `trace_id`） |
 | `stage` | `subagent`、`stage`、`status`、`score?`、`direction?`、`stock_code?`、`stock_name?` | 子 Agent 内部阶段（diagnosis/technical 等） |
 | `interrupt` | `data`（HITLRequest）、`thread_id?` | 估值完成征求决策；`data.action_requests` + `data.review_configs` |
-| `done` | `interrupted: bool` | 流结束 |
+| 结束帧 | `{"done":true}` | 失败时追加 `failed:true`。前一帧为带 `error:true` 的 chunk，含可显示的提示和可选 HTTP 状态码 |
 
 **HITL 交互流程**：`interrupt` → 前端展示确认卡片 → `POST /resume`（body 携带用户决策）→ 续流 → 结束。
 
@@ -283,8 +272,7 @@
 |---|---|---|
 | 偏好问卷 | Python `/api/preferences` GET/POST | 后端已备，前端未接（首次进入触发，可跳过） |
 | 实时行情 | Java `/api/stock/quote` / WS `/ws/quote` | 未接（TradingView 目前仅 K 线） |
-| 自选股 | Java `/api/watchlist/*` | 未接 |
+| 自选股 | Java `/api/watchlist/*` | 数据页读取，AI 工具经 Java 增删 |
 | 大盘看板 | Java `/api/market/*` | 未接 |
 | 新闻/研报 | Python `/api/news/list`、`/api/research/list` | 未接 |
 | 数据监控 | Java `/api/monitor/*` | 未接 |
-| 技术面看板数据源（DEMO） | Python `/api/demo/fundflow`、`/api/demo/shareholders` | **后端已备（demo）**，前端 5 卡看板待实现 |

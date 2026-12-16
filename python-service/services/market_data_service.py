@@ -6,33 +6,19 @@ from datetime import date, datetime
 from typing import Any, Optional
 
 from sqlalchemy import text
+from domain.market import stock_code, stock_exchange
+from providers.common import SHANGHAI
 
 from services import kline_cache_service as kcs
-from shared.config import settings
+from shared.database import new_session
 from shared.data_filter import filter_kline_bars
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
-
-
-def _session() -> Session:
-    return Session(_engine)
-
-
-def get_latest_market_date(symbol: str) -> Optional[datetime.date]:
+def get_latest_market_date(symbol: str) -> Optional[date]:
     # 必带 timeframe：索引 (symbol, timeframe, trade_date) 下，仅按 symbol 过滤会
     # 失去 MIN/MAX 优化（需扫该标的所有周期行），补等值条件后恢复 O(1)
-    session = _session()
+    session = new_session()
     try:
         row = session.execute(
             text("SELECT MAX(trade_date) FROM market_data WHERE symbol = :sym AND timeframe = '1d'"),
@@ -46,11 +32,17 @@ def get_latest_market_date(symbol: str) -> Optional[datetime.date]:
 
 
 def upsert_market_data(rows: list[dict[str, Any]]) -> None:
-    session = _session()
-    try:
-        for row in rows:
-            session.execute(
-                text("""
+    with new_session() as session, session.begin():
+        write_bars(session,rows)
+
+    # 缓存失效信号：必须在 commit 之后发出，否则 Java 可能抢先回源读到旧值并
+    # 写回缓存（read-modify-write 竞态）。这里调用会吞掉自身异常，不影响写入。
+    kcs.bump_kline_versions(row.get("symbol") for row in rows)
+
+
+def write_bars(session,rows):
+    if rows:
+        session.execute(text("""
                     INSERT INTO market_data
                         (symbol, trade_date, timeframe, ts_open, open, high, low, close,
                          volume, amount, pct_chg, closed)
@@ -62,26 +54,14 @@ def upsert_market_data(rows: list[dict[str, Any]]) -> None:
                         close = VALUES(close), volume = VALUES(volume), amount = VALUES(amount),
                         pct_chg = VALUES(pct_chg), closed = VALUES(closed),
                         fetched_at = NOW()
-                """),
-                row,
-            )
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-    # 缓存失效信号：必须在 commit 之后发出，否则 Java 可能抢先回源读到旧值并
-    # 写回缓存（read-modify-write 竞态）。这里调用会吞掉自身异常，不影响写入。
-    kcs.bump_kline_versions(row.get("symbol") for row in rows)
+                """),rows)
 
 
 def bars_to_rows(symbol: str, bars: list) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for bar in reversed(bars):
         ts_sec = int(bar.ts_open) / 1000
-        trade_date = datetime.utcfromtimestamp(ts_sec).date()
+        trade_date = datetime.fromtimestamp(ts_sec, SHANGHAI).date()
         rows.append({
             "symbol": symbol,
             "trade_date": trade_date,
@@ -102,19 +82,19 @@ def bars_to_rows(symbol: str, bars: list) -> list[dict[str, Any]]:
     return valid
 
 
-def estimate_days_since(latest_date: datetime.date) -> int:
-    today = datetime.now().date()
+def estimate_days_since(latest_date: date) -> int:
+    today = datetime.now(SHANGHAI).date()
     delta = today - latest_date
     return max(1, delta.days)
 
 
-def bar_trade_date(bar) -> datetime.date:
+def bar_trade_date(bar) -> date:
     ts_sec = int(bar.ts_open) / 1000
-    return datetime.utcfromtimestamp(ts_sec).date()
+    return datetime.fromtimestamp(ts_sec, SHANGHAI).date()
 
 
 def get_realtime_quote(symbols: list[str]) -> list[dict[str, Any]]:
-    session = _session()
+    session = new_session()
     try:
         quotes: list[dict[str, Any]] = []
         for sym in symbols:
@@ -169,13 +149,17 @@ def get_kline_history(
     - 支持按日期范围或全量查询，按 trade_date DESC 取 limit 条后正序返回。
     - start_date/end_date 接受 YYYY-MM-DD 字符串，内部转为 date 对象传入 SQL。
     """
-    sql = (
-        "SELECT symbol, trade_date, timeframe, ts_open, open, high, low, close, "
-        "volume, amount, pct_chg, closed "
-        "FROM market_data "
-        "WHERE symbol = :sym AND timeframe = :tf"
-    )
-    params: dict[str, Any] = {"sym": symbol, "tf": timeframe, "limit": limit}
+    code = stock_code(symbol)
+    sql = """
+        SELECT symbol, trade_date, timeframe, ts_open, open, high, low, close,
+               volume, amount, pct_chg, closed
+        FROM market_data
+        WHERE symbol IN (:sym, :qualified) AND timeframe = :tf AND closed = TRUE
+          AND ts_open IS NOT NULL AND volume IS NOT NULL
+          AND open > 0 AND high > 0 AND low > 0 AND close > 0
+    """
+    params = {"sym": code, "qualified": f"{code}.{stock_exchange(code)}",
+              "tf": timeframe, "limit": limit}
     if start_date:
         sd = datetime.strptime(start_date, "%Y-%m-%d").date()
         sql += " AND trade_date >= :start_date"
@@ -184,9 +168,17 @@ def get_kline_history(
         ed = datetime.strptime(end_date, "%Y-%m-%d").date()
         sql += " AND trade_date <= :end_date"
         params["end_date"] = ed
-    sql += " ORDER BY trade_date DESC LIMIT :limit"
+    # Legacy data may contain the same day with and without an exchange suffix.
+    sql = f"""
+        SELECT * FROM (
+            SELECT bars.*, ROW_NUMBER() OVER (
+                PARTITION BY trade_date, CASE WHEN timeframe = '1d' THEN 0 ELSE ts_open END
+                ORDER BY CASE WHEN symbol = :sym THEN 0 ELSE 1 END
+            ) AS rn FROM ({sql}) AS bars
+        ) AS ranked WHERE rn = 1 ORDER BY trade_date DESC, ts_open DESC LIMIT :limit
+    """
 
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(text(sql), params).fetchall()
     finally:
@@ -203,14 +195,14 @@ def get_kline_history(
             "symbol": r.symbol,
             "trade_date": td_str,
             "timeframe": r.timeframe,
-            "ts_open": int(r.ts_open) if r.ts_open is not None else 0,
-            "open": float(r.open) if r.open is not None else 0.0,
-            "high": float(r.high) if r.high is not None else 0.0,
-            "low": float(r.low) if r.low is not None else 0.0,
-            "close": float(r.close) if r.close is not None else 0.0,
-            "volume": int(r.volume) if r.volume is not None else 0,
-            "amount": float(r.amount) if r.amount is not None else 0.0,
+            "ts_open": int(r.ts_open) if r.ts_open is not None else None,
+            "open": float(r.open) if r.open is not None else None,
+            "high": float(r.high) if r.high is not None else None,
+            "low": float(r.low) if r.low is not None else None,
+            "close": float(r.close) if r.close is not None else None,
+            "volume": int(r.volume) if r.volume is not None else None,
+            "amount": float(r.amount) if r.amount is not None else None,
             "pct_chg": float(r.pct_chg) if r.pct_chg is not None else None,
-            "closed": int(r.closed) if r.closed is not None else 1,
+            "closed": int(r.closed) if r.closed is not None else None,
         })
     return bars

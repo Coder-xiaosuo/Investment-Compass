@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   createChart,
   CandlestickSeries,
@@ -13,7 +13,6 @@ import {
 } from 'lightweight-charts'
 import { Loader2 } from 'lucide-react'
 import { useKlineApi } from '@/hooks/useKlineApi'
-import { aggregateToMonthly, aggregateToWeekly } from '@/lib/aggregate'
 import { calcBIAS, calcBOLL, calcKDJ, calcMA, calcMACD, type OHLCBar } from '@/lib/indicators'
 import type { KlineBar, StockDetail, StockQuote } from '@/types/kline'
 import { cn } from '@/lib/utils'
@@ -25,11 +24,11 @@ interface KLineCardProps {
 type PeriodKey = '1m' | '1d' | '1w' | '1M'
 type SubIndicator = 'MACD' | 'KDJ' | 'BOLL' | 'BIAS'
 
-const PERIODS: { key: PeriodKey; label: string; intraday?: boolean; aggregate?: boolean }[] = [
+const PERIODS: { key: PeriodKey; label: string; intraday?: boolean }[] = [
   { key: '1m', label: '分时', intraday: true },
   { key: '1d', label: '日K' },
-  { key: '1w', label: '周K', aggregate: true },
-  { key: '1M', label: '月K', aggregate: true },
+  { key: '1w', label: '周K' },
+  { key: '1M', label: '月K' },
 ]
 
 const SUB_INDICATORS: SubIndicator[] = ['MACD', 'KDJ', 'BOLL', 'BIAS']
@@ -142,29 +141,17 @@ export function KLineCard({ symbol }: KLineCardProps) {
   const bias = useMemo(() => calcBIAS(ohlc), [ohlc])
 
   // 周期 / 标的切换时加载 K 线（周/月由日线聚合）
-  const load = useCallback(async () => {
+  useEffect(() => {
+    let cancelled = false
     setLoading(true)
     setError(null)
-    try {
-      let result: KlineBar[]
-      if (period === '1w' || period === '1M') {
-        const daily = await fetchKlineHistory(symbol, '1d', 500)
-        result = period === '1w' ? aggregateToWeekly(daily) : aggregateToMonthly(daily)
-      } else {
-        result = await fetchKlineHistory(symbol, period === '1m' ? '1m' : '1d', period === '1m' ? 480 : 200)
-      }
-      setBars(result)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '获取K线数据失败')
-      setBars([])
-    } finally {
-      setLoading(false)
-    }
+    setBars([])
+    fetchKlineHistory(symbol, period, period === '1m' ? 480 : 200)
+      .then(result => { if (!cancelled) setBars(result) })
+      .catch(err => { if (!cancelled) setError(err instanceof Error ? err.message : '获取K线数据失败') })
+      .finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
   }, [symbol, period, fetchKlineHistory])
-
-  useEffect(() => {
-    load()
-  }, [load])
 
   // 标的切换时拉取行情快照与详情（左栏价格面板）
   useEffect(() => {
@@ -310,11 +297,11 @@ export function KLineCard({ symbol }: KLineCardProps) {
         /* ignore */
       }
       const vol = volChart.addSeries(HistogramSeries, { priceFormat: { type: 'volume' }, priceScaleId: '' })
-      const volData = ohlc.map((b) => ({
+      const volData = ohlc.flatMap((b) => b.volume == null ? [] : [{
         time: b.time,
         value: b.volume,
         color: b.close >= b.open ? 'rgba(220, 38, 38, 0.45)' : 'rgba(22, 163, 74, 0.45)',
-      }))
+      }])
       vol.setData(volData)
       volSeriesRef.current = vol
       volDataRef.current = volData
@@ -366,7 +353,7 @@ export function KLineCard({ symbol }: KLineCardProps) {
       if (sub === 'MACD') {
         addLine('#3b82f6', macd.map((m) => ({ time: m.time, value: m.dif })), 'DIF')
         addLine('#f59e0b', macd.map((m) => ({ time: m.time, value: m.dea })), 'DEA')
-        addHist(macd.map((m) => ({ time: m.time, value: Math.abs(m.hist), color: m.hist >= 0 ? 'rgba(220, 38, 38, 0.5)' : 'rgba(22, 163, 74, 0.5)' })))
+        addHist(macd.map((m) => ({ time: m.time, value: m.hist, color: m.hist >= 0 ? 'rgba(220, 38, 38, 0.5)' : 'rgba(22, 163, 74, 0.5)' })))
         subDataRef.current = macd.map((m) => ({ time: m.time, value: m.dif }))
       } else if (sub === 'KDJ') {
         addLine('#3b82f6', kdj.map((m) => ({ time: m.time, value: m.k })), 'K')
@@ -396,12 +383,9 @@ export function KLineCard({ symbol }: KLineCardProps) {
   const changePct = detail?.changePercent ?? quote?.changePct
   const changeAmt =
     detail?.change ??
-    (quote && quote.close != null && quote.preClose != null ? quote.close - quote.preClose : 0)
-  const isUp = (changePct ?? 0) >= 0
-  const trendColor = isUp ? UP : DOWN
-  // 后端 turnover_rate 个别记录为万分比（>100），合理化为主比
-  const turnover =
-    lastBar?.turnover_rate != null ? (lastBar.turnover_rate >= 100 ? lastBar.turnover_rate / 100 : lastBar.turnover_rate) : null
+    (quote && quote.close != null && quote.preClose != null ? quote.close - quote.preClose : null)
+  const trendColor = changePct == null || changePct === 0 ? 'inherit' : changePct > 0 ? UP : DOWN
+  const turnover = lastBar?.turnover_rate
 
   return (
     <div className="flex h-full min-h-0">

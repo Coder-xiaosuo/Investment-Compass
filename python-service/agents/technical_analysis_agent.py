@@ -6,7 +6,7 @@ Technical Analysis CompiledSubAgent — A 股技术分析子 Agent。
   1. parse_node:           解析输入（JSON 或自然语言）→ 获取 K 线 → 算法计算市场数据  (纯函数)
   2. features_node:        pa_features 渲染程序结构特征文本（客观锚点）  (纯函数)
   3. stage1_node:          Stage1 市场诊断（LLM）：特征 + K 线摘要 → MarketDiagnosis  (1 次 LLM)
-  4. load_strategies:      基于 Stage1 诊断 + 市场数据路由策略文本  (纯函数)
+  4. load_strategies:      按《市场诊断框架》静态路由表选策略文件（pa_strategy_router）(纯函数)
   5. inject_experience:    从经验库检索相似历史案例（含失败反例）注入 state  (读侧经验闭环)
   6. pa_node:              Stage2 交易决策（LLM）：诊断 + 特征 + 策略 + 经验 → TechnicalResult  (1 次 LLM)
   7. merge_node:           合并结果，设置 structured_response 返回主 Agent
@@ -17,10 +17,8 @@ Technical Analysis CompiledSubAgent — A 股技术分析子 Agent。
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -30,57 +28,19 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.message import MessagesState
 
 from agents.pa_agent import MarketDiagnosis, TechnicalResult
+from agents.pa_strategy_router import (
+    decision_gating_note,
+    describe_files,
+    route_strategy_files,
+)
 from shared.config import get_llm, settings
 from shared.utils import generate_trace_id
 
 logger = logging.getLogger(__name__)
 
-# ── 飞书推送幂等：已推送过的 trace_id 进程内缓存 ───────────────────────────────
-# 根因：TA 子 Agent 每次执行 merge_node 都会推送一次飞书；HITL resume / 主 Agent
-# 重复委派会导致同一决策（同一 trace_id）被多次推送。落库已用 trace_id upsert
-# 幂等，此处对推送同样做幂等：推送成功后才记录，重复 trace_id 直接跳过。
-_pushed_feishu_trace_ids: set[str] = set()
-_feishu_lock = threading.Lock()
-
-
-def _feishu_already_pushed(trace_id: str) -> bool:
-    """trace_id 是否已推送过（线程安全）。"""
-    if not trace_id:
-        return False
-    with _feishu_lock:
-        return trace_id in _pushed_feishu_trace_ids
-
-
-def _mark_feishu_pushed(trace_id: str) -> None:
-    """记录已推送的 trace_id（线程安全）。"""
-    if not trace_id:
-        return
-    with _feishu_lock:
-        _pushed_feishu_trace_ids.add(trace_id)
-
 # ── Prompt 目录（策略 .txt 文件位置） ──────────────────────────────────────────
+# 策略路由（状态/形态 → 文件）在 agents/pa_strategy_router.py，本模块只负责读文件。
 _PROMPT_DIR = Path(__file__).parent.parent / "pa_analyzer" / "prompts"
-
-# ── 策略文件映射 ────────────────────────────────────────────────────────────────
-_STRATEGY_FILES: dict[str, list[str]] = {
-    "bull_channel": ["上涨通道分析识别.txt", "上涨通道交易策略.txt"],
-    "bear_channel": ["下跌通道分析识别.txt", "下跌通道交易策略.txt"],
-    "trading_range": ["震荡区间分析识别.txt", "震荡区间交易策略.txt"],
-}
-# 所有分析共用的基础文件
-_BASE_STRATEGY_FILES = [
-    "逐棒分析检查单.txt",
-    "文件16-K线信号识别.txt",
-    "文件17-止损和止盈与仓位管理.txt",
-    "文件23-MeasuredMove与结构目标.txt",
-]
-# A 股专属补充
-_A_SHORE_EXTRA = {
-    "涨停": "A股涨停板策略.txt",
-    "缺口": "A股缺口策略.txt",
-    "支撑阻力": "A股支撑阻力.txt",
-    "板块联动": "A股板块联动.txt",
-}
 
 
 # ── State ────────────────────────────────────────────────────────────────────
@@ -96,8 +56,8 @@ class InvestmentState(MessagesState):
     pa_result: dict = {}  # 技术分析结果（含 direction / confidence）
     strategy_text: str = ""  # 加载的策略文本
     experience_refs: str = ""  # 经验库检索到的历史经验文本（读侧注入，空串兜底）
-    backtest_mode: bool = False  # LLM 回测模式：禁用经验注入与决策落库/飞书推送
-    trace_id: str = ""  # 决策幂等键：parse_node 一次生成，贯穿落库/报告/飞书
+    backtest_mode: bool = False  # LLM 回测模式：禁用经验注入与决策落库
+    trace_id: str = ""  # 决策幂等键：parse_node 一次生成，贯穿落库/报告
     structured_response: Any = None  # CompiledSubAgent 返回给父 Agent
     # ── Pa_Agent 两阶段编排新增字段 ──
     bars: list = []  # parse_node 存的 KlineBar 列表（newest-first，索引0=最新）
@@ -166,8 +126,8 @@ def _coerce_technical_json(parsed: dict, state: InvestmentState) -> dict:
     support/resistance 输出为列表（回退算法支撑阻力）、
     signals 输出为 dict（扁平化为字符串数组）。schema 本身保持不变。
     """
-    parsed.setdefault("stock_code", _get_stock_code(state))
-    parsed.setdefault("stock_name", _get_stock_name(state))
+    parsed["stock_code"] = _get_stock_code(state)
+    parsed["stock_name"] = _get_stock_name(state)
 
     # support/resistance 若输出为列表（常见误用），回退到算法计算的关键价位
     sr = (state.get("market_data") or {}).get("support_resistance") or {}
@@ -194,45 +154,6 @@ def _coerce_technical_json(parsed: dict, state: InvestmentState) -> dict:
     return parsed
 
 
-def _route_strategy(market_data: dict) -> list[str]:
-    """从算法市场数据路由到策略文件列表。"""
-    files: list[str] = []
-
-    # 通道/区间基础文件
-    channel = market_data.get("structure", {}).get("channel_type", "trading_range")
-    files.extend(_STRATEGY_FILES.get(channel, _STRATEGY_FILES["trading_range"]))
-
-    # 宽窄通道补充
-    atr_pct = market_data.get("volatility", {}).get("atr_pct", 0)
-    if atr_pct < 1.0:
-        files.append("文件13-窄通道与宽通道策略.txt")
-
-    # 极速行情
-    hl_trend = market_data.get("structure", {}).get("hl_trend_pct", 0)
-    if abs(hl_trend) > 8:
-        direction = "上涨" if hl_trend > 0 else "下跌"
-        files.append(f"极速{direction}分析识别.txt")
-        files.append(f"极速{direction}交易策略.txt")
-
-    # 基础文件
-    files.extend(_BASE_STRATEGY_FILES)
-
-    # A 股专属（根据信号关键词匹配）
-    signals = market_data.get("signals", [])
-    for keyword, file in _A_SHORE_EXTRA.items():
-        if any(keyword in s for s in signals):
-            files.append(file)
-
-    # 去重保序
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for f in files:
-        if f not in seen:
-            seen.add(f)
-            deduped.append(f)
-    return deduped
-
-
 # ── 节点函数 ──────────────────────────────────────────────────────────────────
 
 
@@ -246,7 +167,7 @@ def _extract_user_input(state: InvestmentState) -> str:
     if not msgs:
         return ""
 
-    for m in msgs:
+    for m in reversed(msgs):
         if isinstance(m, dict):
             if m.get("role") in ("user", "human"):
                 return str(m.get("content", ""))
@@ -271,7 +192,8 @@ def parse_node(state: InvestmentState) -> dict:
     解析失败回退原文本提取股票（_extract_user_input / extract_stock_identifier）。
     """
     from agents.pa_agent import _compute_market_data
-    from agents.stock_utils import extract_stock_identifier, get_kline_bars, resolve_symbol
+    from agents.stock_utils import extract_stock_identifier, resolve_symbol
+    from services.research_data import ResearchData
 
     # 从 messages 提取用户输入
     user_msg = _extract_user_input(state).strip()
@@ -301,7 +223,9 @@ def parse_node(state: InvestmentState) -> dict:
         # 回退：从自然语言句子中提取股票标识
         stock_identifier = extract_stock_identifier(user_msg)
 
-    code = resolve_symbol(stock_identifier) or stock_identifier
+    if state.get("backtest_mode") and not as_of:
+        raise ValueError("回测必须提供历史日期")
+    code = stock_identifier if as_of else resolve_symbol(stock_identifier)
     if not code:
         return {
             "stock_code": "",
@@ -311,7 +235,8 @@ def parse_node(state: InvestmentState) -> dict:
 
     # 获取 K 线（回测模式按 as_of 截断，避免未来信息）
     bar_count = 100
-    bars = get_kline_bars(code, "1d", bar_count, end_date=as_of)
+    data = ResearchData(code, as_of)
+    bars = data.technical_bars(bar_count)
     if not bars:
         return {
             "stock_code": code,
@@ -324,25 +249,25 @@ def parse_node(state: InvestmentState) -> dict:
     market_data["stock_code"] = code
     market_data["last_close"] = float(bars[0].close)
 
-    # 获取股票名称
-    from services.stock_metadata_service import search_stocks
-
-    stock_name = stock_identifier
-    try:
-        matches = search_stocks(code, limit=1)
-        if matches:
-            stock_name = matches[0].get("stock_name", stock_identifier)
-    except Exception:
-        pass
+    stock_name = ""
+    if not as_of:
+        from services.stock_metadata_service import search_stocks
+        try:
+            matches = search_stocks(code, limit=1)
+            if matches:
+                stock_name = matches[0].get("stockName") or ""
+        except Exception as exc:
+            logger.warning("读取证券名称失败 %s", exc)
 
     return {
         "stock_code": code,
         "stock_name": stock_name,
         "market_data": market_data,
+        "backtest_mode": bool(as_of),
         "va_summary": va_summary,
         "bars": bars,  # newest-first KlineBar 列表，供 features_node 渲染结构特征
         # 唯一一处生成决策幂等键：本次分析从此刻起 trace_id 固定，
-        # 决策卡片落库（upsert）、报告文件命名、飞书推送均复用同一值
+        # 决策卡片落库（upsert）、报告文件命名均复用同一值
         "trace_id": generate_trace_id(),
     }
 
@@ -427,6 +352,7 @@ def stage1_node(state: InvestmentState) -> dict:
     )
     user_content = f"{features_text}\n\n## K线摘要\n{kline_subset}"
 
+    failed = False
     try:
         response = get_llm().invoke([
             SystemMessage(content=system_prompt),
@@ -438,6 +364,7 @@ def stage1_node(state: InvestmentState) -> dict:
     except Exception as exc:
         logger.warning("Stage1 市场诊断解析失败: %s", exc)
         diagnosis = MarketDiagnosis()
+        failed = True
 
     _stream_stage_event(
         "diagnosis", "done",
@@ -445,43 +372,25 @@ def stage1_node(state: InvestmentState) -> dict:
         cycle_position=diagnosis.cycle_position,
         direction=diagnosis.direction,
     )
-    return {"stage1_diagnosis": diagnosis.model_dump()}
-
-
-def _override_channel_files(files: list[str], direction: str) -> list[str]:
-    """按 Stage1 诊断方向覆盖通道族文件选择（bullish→上涨通道 / bearish→下跌通道）。
-
-    仅替换通道族文件（上涨/下跌通道、震荡区间），其余（极速、窄宽通道、
-    基础文件、A 股专属）保持 _route_strategy 的原逻辑不变。
-    """
-    channel_files = (
-        _STRATEGY_FILES["bull_channel"]
-        if direction == "bullish"
-        else _STRATEGY_FILES["bear_channel"]
-    )
-    all_channel = set(_STRATEGY_FILES["bull_channel"]) | set(
-        _STRATEGY_FILES["bear_channel"]
-    ) | set(_STRATEGY_FILES["trading_range"])
-    kept = [f for f in files if f not in all_channel]
-    return channel_files + kept
+    # 解析失败 → 返回空诊断，令策略路由回退算法基线；
+    # 与「LLM 明确输出 unknown」区分（后者按文档不加载策略、阶段二输出 wait）。
+    return {"stage1_diagnosis": {} if failed else diagnosis.model_dump()}
 
 
 def load_strategies_node(state: InvestmentState) -> dict:
-    """加载策略文本：基于 Stage1 诊断 + 算法市场数据路由选文件。
+    """加载策略文本：按《市场诊断框架》静态路由表（见 pa_strategy_router）选文件。
 
-    兜底沿用 `_route_strategy(market_data)`；若 Stage1 诊断的 cycle_position
-    明确（非 unknown）且 direction 明确（bullish/bearish），则按方向覆盖
-    通道文件选择；其余（极速/窄宽通道/基础文件/A 股专属）逻辑保持不变。
+    路由依据阶段一诊断的 ``cycle_position`` / ``direction`` / ``spike_stage`` /
+    ``alternative_cycle_position`` / ``detected_patterns`` / ``climax_risk``，并叠加
+    窄通道、极速、A 股关键词等算法补充。诊断缺失时回退算法基线路由；
+    ``cycle_position=unknown`` 时按文档不加载任何策略文件（阶段二输出 wait）。
     """
-    files = _route_strategy(state.get("market_data", {}))
-
-    # Stage1 诊断路由：direction 明确且 cycle_position 明确时按方向覆盖通道文件
     diagnosis = state.get("stage1_diagnosis") or {}
-    cycle_position = diagnosis.get("cycle_position") or "unknown"
-    direction = diagnosis.get("direction") or "neutral"
-    if cycle_position != "unknown" and direction in ("bullish", "bearish"):
-        files = _override_channel_files(files, direction)
-
+    files = route_strategy_files(diagnosis, state.get("market_data") or {})
+    if files:
+        logger.info("策略路由：%d 个文件 %s", len(files), describe_files(files))
+    else:
+        logger.info("策略路由：无文件（诊断 unknown 或数据不足）")
     texts = [_load_txt(f) for f in files]
     return {"strategy_text": "\n\n---\n\n".join(texts)}
 
@@ -580,9 +489,11 @@ def pa_node(state: InvestmentState) -> dict:
             f"{experience_refs}\n\n"
         )
 
+    gating = decision_gating_note(stage1_diagnosis)
     full_prompt = (
         f"{stage2_prompt}\n\n"
         f"## 市场诊断（Stage1）\n{json.dumps(stage1_diagnosis, ensure_ascii=False, default=str)}\n\n"
+        f"{gating}"
         f"## 程序结构特征\n{features_text}\n\n"
         f"## 策略参考\n\n{strategy}\n\n"
         f"{exp_section}"
@@ -605,17 +516,8 @@ def pa_node(state: InvestmentState) -> dict:
         return {"pa_result": pa.model_dump()}
     except Exception as e:
         logger.warning("PA JSON parse failed: %s", e)
-        _stream_stage_event("technical", "done", stock_code=code, direction="neutral")
-        return {
-            "pa_result": {
-                "stock_code": code,
-                "stock_name": name,
-                "direction": "neutral",
-                "confidence": 0.0,
-                "summary": f"技术分析异常: {e}",
-                "risk_warnings": ["LLM 输出解析失败"],
-            }
-        }
+        _stream_stage_event("technical", "done", stock_code=code)
+        return {"structured_response": {"error": True, "error_message": "技术分析结果无效，未生成决策"}}
 
 
 def _save_decision_card(state: InvestmentState) -> None:
@@ -650,9 +552,9 @@ def _save_decision_card(state: InvestmentState) -> None:
         # 行业分类（DB 查询，异常或缺失填空字符串）
         sector = ""
         try:
-            from services.industry_service import get_industry
+            from services.research_data import ResearchData
 
-            industry = get_industry(stock_code, auto_sync=False) or {}
+            industry = ResearchData(stock_code).industry(refresh=False) or {}
             sector = industry.get("industryL1", "") or ""
         except Exception as exc:
             logger.warning("获取行业分类失败: %s", exc)
@@ -704,176 +606,6 @@ def _save_decision_card(state: InvestmentState) -> None:
         logger.warning("写入决策卡片失败: %s", exc)
 
 
-# ── 飞书通知（决策推送）────────────────────────────────────────────────────────
-def _build_decision_dict(state: InvestmentState) -> dict:
-    """从 state 组装决策 dict（与 _save_decision_card 同源数据），用于飞书推送。
-
-    字段与 decision_cards 表对齐：symbol/stock_name/action/current_price/
-    stop_loss_price/take_profit_price/market_cycle/pattern/reasoning。
-    review_outcome 为复盘回填字段，决策时通常为空。
-    """
-    stock_code = state.get("stock_code", "") or ""
-    stock_name = state.get("stock_name", "") or ""
-    va_summary = state.get("va_summary") or {}
-    pa_result = state.get("pa_result") or {}
-    market_data = state.get("market_data") or {}
-
-    # action 映射：direction → buy→BUY / sell→SELL / 其他→HOLD
-    action = "HOLD"
-    direction = (pa_result or {}).get("direction", "")
-    action = {"buy": "BUY", "sell": "SELL"}.get(direction, "HOLD")
-
-    patterns = (pa_result or {}).get("patterns") or [""]
-    pattern = patterns[0] if patterns else ""
-
-    # reasoning：估值摘要 + 技术分析摘要，用 "；" 分隔，缺则留空
-    reasoning = ""
-    parts = []
-    if va_summary.get("summary"):
-        parts.append(str(va_summary["summary"]))
-    if pa_result.get("summary"):
-        parts.append(str(pa_result["summary"]))
-    reasoning = "；".join(parts)
-
-    return {
-        "symbol": stock_code,
-        "stock_name": stock_name,
-        "action": action,
-        "current_price": market_data.get("last_close"),
-        "stop_loss_price": (pa_result or {}).get("support"),
-        "take_profit_price": (pa_result or {}).get("resistance"),
-        "market_cycle": (pa_result or {}).get("market_cycle", "") or "",
-        "pattern": pattern,
-        "reasoning": reasoning,
-        "review_outcome": None,
-    }
-
-
-def _fetch_recent_bars(symbol: str, limit: int = 60) -> list[dict]:
-    """从 market_data 表取最近 N 根已收盘日线（按时间升序），供 K 线绘图。
-
-    parse_node 只把算法计算结果（market_data）存入 state，K 线原始 bars
-    未落 state，因此推送时按 symbol 从库中补查。
-    """
-    from sqlalchemy import text
-
-    from shared.config import _engine
-    from sqlalchemy.orm import Session
-
-    if not symbol:
-        return []
-    sql = (
-        "SELECT trade_date, open, high, low, close, volume "
-        "FROM market_data "
-        "WHERE symbol = :sym AND timeframe = '1d' AND closed = TRUE "
-        "ORDER BY trade_date DESC LIMIT :limit"
-    )
-    session = Session(_engine)
-    try:
-        rows = session.execute(text(sql), {"sym": symbol, "limit": limit}).fetchall()
-    except Exception as exc:
-        logger.warning("获取 %s 最近 K 线失败（跳过截图）: %s", symbol, exc)
-        return []
-    finally:
-        session.close()
-
-    bars: list[dict] = []
-    for r in reversed(rows):  # DESC → ASC（旧 → 新），符合绘图输入约定
-        td = r.trade_date
-        if hasattr(td, "strftime"):
-            td_str = td.strftime("%Y-%m-%d")
-        else:
-            td_str = str(td)
-        bars.append({
-            "trade_date": td_str,
-            "open": float(r.open) if r.open is not None else 0.0,
-            "high": float(r.high) if r.high is not None else 0.0,
-            "low": float(r.low) if r.low is not None else 0.0,
-            "close": float(r.close) if r.close is not None else 0.0,
-            "volume": float(r.volume) if r.volume is not None else 0,
-        })
-    return bars
-
-
-def _push_feishu_sync(state: InvestmentState) -> None:
-    """同步推送飞书通知（无事件循环时的兜底路径）。
-
-    决策文本（build_decision_card_text）+ K 线截图（render_kline_chart）组装
-    交互卡片推送；截图或上传失败自动回退纯文本。未启用或失败仅告警，绝不抛异常。
-    """
-    # 幂等：同一 trace_id（同一决策）只推送一次，防 HITL resume / 重复委派多次发送
-    trace_id = state.get("trace_id", "") or ""
-    if _feishu_already_pushed(trace_id):
-        logger.debug("飞书推送跳过（trace_id=%s 已推送过）", trace_id)
-        return
-    try:
-        from services.feishu_notifier import (
-            build_decision_card_text,
-            get_feishu_notifier,
-        )
-        from services.kline_chart import render_kline_chart
-
-        notifier = get_feishu_notifier()
-        if not notifier.is_enabled():
-            return
-        decision = _build_decision_dict(state)
-        text = build_decision_card_text(decision)
-
-        # K 线截图：任何异常（无数据/绘图失败）回退文本推送，绝不中断
-        image_bytes: bytes | None = None
-        try:
-            bars = _fetch_recent_bars(decision.get("symbol") or "")
-            if bars:
-                image_bytes = render_kline_chart(
-                    bars,
-                    symbol=decision.get("symbol") or "",
-                    stock_name=decision.get("stock_name") or "",
-                    support=decision.get("stop_loss_price"),
-                    resistance=decision.get("take_profit_price"),
-                )
-        except Exception as exc:
-            logger.warning("K 线截图生成失败，回退文本推送: %s", exc)
-            image_bytes = None
-
-        # 有截图 → 交互卡片；否则纯文本
-        ok = notifier.send_decision_card(text, image_bytes)
-        if ok and trace_id:
-            _mark_feishu_pushed(trace_id)
-    except Exception as exc:
-        logger.warning("飞书通知同步推送失败: %s", exc)
-
-
-async def _push_feishu_async(state: InvestmentState) -> None:
-    """异步推送飞书通知（在线程池执行同步发送，避免阻塞事件循环）。"""
-    try:
-        await asyncio.to_thread(_push_feishu_sync, state)
-    except Exception as exc:
-        logger.warning("飞书通知异步推送失败: %s", exc)
-
-
-def _notify_feishu(state: InvestmentState) -> None:
-    """调度飞书决策通知：优先挂到事件循环异步执行，无事件循环则同步兜底。
-
-    幂等：已推送过的 trace_id（同一决策）直接跳过，不创建多余任务。
-    绝不阻塞 merge_node 返回，也绝不向上抛异常。
-    """
-    try:
-        trace_id = state.get("trace_id", "") or ""
-        if _feishu_already_pushed(trace_id):
-            logger.debug("飞书推送跳过（trace_id=%s 已推送过）", trace_id)
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is not None:
-            loop.create_task(_push_feishu_async(state))
-        else:
-            _push_feishu_sync(state)
-    except Exception as exc:
-        logger.warning("飞书通知调度失败: %s", exc)
-
-
 def merge_node(state: InvestmentState) -> dict:
     """合并结果，设置 structured_response 返回主 Agent。"""
     stock_code = _get_stock_code(state)
@@ -903,11 +635,8 @@ def merge_node(state: InvestmentState) -> dict:
         watch_points=pa.get("watch_points", []),
     )
 
-    # 决策落库（全量决策事实层，供复盘与经验提升）与飞书推送：
-    # 回测模式旁路，避免污染线上决策事实层与触发真实推送
     if not state.get("backtest_mode"):
         _save_decision_card(state)
-        _notify_feishu(state)
 
     # 完整结构化结果：TechnicalResult 基础上追加估值摘要/技术原始结果/融合决策，
     # 供主 Agent 汇总与 chat_service 组装前端决策卡片（value_assessment/pa_analysis/fusion）
@@ -975,12 +704,18 @@ def build_technical_analysis_agent() -> CompiledSubAgent:
     builder.add_node("merge", merge_node)  # type: ignore
 
     builder.set_entry_point("parse")
-    builder.add_edge("parse", "features")
+    builder.add_conditional_edges(
+        "parse", lambda state: "features" if state.get("bars") else END,
+        {"features": "features", END: END},
+    )
     builder.add_edge("features", "stage1")
     builder.add_edge("stage1", "load_strategies")
     builder.add_edge("load_strategies", "inject_experience")
     builder.add_edge("inject_experience", "pa")
-    builder.add_edge("pa", "merge")
+    builder.add_conditional_edges(
+        "pa", lambda state: "merge" if state.get("pa_result") else END,
+        {"merge": "merge", END: END},
+    )
     builder.add_edge("merge", END)
 
     graph = builder.compile()

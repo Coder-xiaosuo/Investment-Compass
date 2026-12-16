@@ -418,11 +418,9 @@ class ConversationStreamStore {
     // 记录活跃时间（供等待提示条判断"是否长时间无新输出"）
     runtime.lastEventAt = Date.now()
 
-    // 后端结束事件形如 {"done": true}（key 是 done 而非 type），
-    // 是唯一可靠的「本轮正常结束」信号：收到它才算 completed，
-    // 否则流被截断（网络中断、服务端异常），标记为 failed。
+    // 模型失败也会结束 SSE，保留错误提示并将本轮标为 failed。
     if (event.done === true) {
-      runtime.sawDone = true
+      runtime.sawDone = event.failed !== true
       return
     }
 
@@ -509,6 +507,7 @@ class ConversationStreamStore {
       }
 
       case 'subagent_completed': {
+        if (event.subagent === 'watchlist_manage') window.dispatchEvent(new Event('watchlist-changed'))
         const taskId = String(event.task_id ?? '')
         draft.subagentCards = prev.subagentCards.map((c) =>
           c.taskId === taskId ? { ...c, status: 'completed' as const } : c,
