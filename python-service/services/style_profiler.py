@@ -11,7 +11,6 @@
 - observe_feedback(advice, feedback) HITL 反馈时 LLM 推断 + 更新画像
 - infer_feedback_scores(advice, feedback) LLM 推断器
 - get_radar_profile()                读取雷达图数据
-- render_ascii_radar()               ASCII 雷达图（演示用）
 
 异常处理：所有异常吞掉，绝不影响主对话流。
 """
@@ -26,8 +25,7 @@ from pathlib import Path
 from typing import Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session
+from sqlalchemy import text
 
 from models.style_profile import (
     DIMENSIONS,
@@ -37,6 +35,7 @@ from models.style_profile import (
     StyleProfile,
 )
 from shared.config import settings
+from shared.database import new_session
 
 logger = logging.getLogger(__name__)
 
@@ -53,20 +52,6 @@ def _load_styles() -> dict:
 
 
 # ── DB engine ──────────────────────────────────────────────────────────
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
-
-
-def _session() -> Session:
-    return Session(_engine)
-
-
 # ── LLM 单例（懒加载）────────────────────────────────────────────────
 _inference_llm: Optional[object] = None
 
@@ -125,7 +110,7 @@ def cold_start_init(user_id: str, answers: list[dict]) -> dict:
                 dim_evidence[dim] += 1
 
     # 写入 style_profiles（每维度一行）
-    session = _session()
+    session = new_session()
     try:
         # 清空旧数据（支持重跑冷启动）
         session.execute(
@@ -386,7 +371,7 @@ def observe_feedback(
     inferred = infer_feedback_scores(advice_summary, user_action, user_response)
 
     # 2. 写信号表
-    session = _session()
+    session = new_session()
     try:
         result = session.execute(
             text("""
@@ -422,7 +407,7 @@ def observe_feedback(
 
     # 4. 标记信号已应用
     if applied_dims:
-        session = _session()
+        session = new_session()
         try:
             session.execute(
                 text("UPDATE feedback_signals SET applied = 1, applied_at = NOW() WHERE id = :sid"),
@@ -461,7 +446,7 @@ def observe_feedback(
 def _apply_to_profile(user_id: str, inferred: dict[str, float]) -> list[str]:
     """把 LLM 推断的 score 调整累加到 style_profiles 矩阵。"""
     applied = []
-    session = _session()
+    session = new_session()
     try:
         for dim, delta in inferred.items():
             if dim not in DIMENSIONS or delta == 0.0:
@@ -524,7 +509,7 @@ def _apply_to_profile(user_id: str, inferred: dict[str, float]) -> list[str]:
 
 def _recompute_stable(user_id: str) -> bool:
     """重新评估 stable 状态：6 维度中至少 4 个 evidence_count >= 1 → stable=1。"""
-    session = _session()
+    session = new_session()
     try:
         row = session.execute(
             text("""
@@ -576,7 +561,7 @@ def _match_style(dimension: str, score: float) -> dict:
 
 def get_profile(user_id: str = "default") -> StyleProfile:
     """读取用户当前画像矩阵。"""
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(
             text("""
@@ -645,29 +630,3 @@ def get_radar_profile(user_id: str = "default") -> RadarProfile:
         conversation_count=0,
         points=points, summary=summary,
     )
-
-
-def render_ascii_radar(user_id: str = "default") -> str:
-    """ASCII 雷达图（终端演示用）。"""
-    rp = get_radar_profile(user_id)
-    lines = []
-    lines.append("=" * 60)
-    lines.append(f"  投资风格雷达图 — {user_id}")
-    lines.append("=" * 60)
-    lines.append(f"  状态: {'稳定' if rp.stable else '成长中'}")
-    lines.append("")
-    lines.append("  维度                分数      标签         [0%──50%──100%]")
-    lines.append("  " + "─" * 56)
-    for p in rp.points:
-        bar_len = 30
-        pos = int(p.score_0_100 / 100 * bar_len)
-        bar = " " * pos + "■" + " " * (bar_len - pos - 1)
-        score_str = f"{p.score:+.2f}"
-        lines.append(
-            f"  {p.label:<8}{p.axis_label:<14} {score_str}   "
-            f"{p.matched_style:<10} [{bar}]"
-        )
-    lines.append("")
-    lines.append(f"  画像概要: {rp.summary}")
-    lines.append("=" * 60)
-    return "\n".join(lines)

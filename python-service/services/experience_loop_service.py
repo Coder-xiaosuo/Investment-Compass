@@ -23,7 +23,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shared.config import _engine
+from shared.database import new_session
 from models.experience_entry import ExperienceEntry
 from services.experience_library import get_experience_library
 
@@ -124,7 +124,7 @@ def review_pending_decisions(limit: int = 0) -> int:
     - 幂等：review_outcome 已非空的决策卡不会被选中
     - 单卡异常仅记录 warning，不中断整体流程
     """
-    session = Session(_engine)
+    session = new_session()
     reviewed = 0
     try:
         pending = _fetch_pending_review_decisions(session, limit)
@@ -259,7 +259,7 @@ def promote_pending_experiences(limit: int = 0) -> tuple[int, int]:
     - Chroma upsert 覆盖，天然幂等
     - 单卡异常仅记录 warning，不中断整体流程
     """
-    session = Session(_engine)
+    session = new_session()
     lib = get_experience_library()  # 模块级单例，一次获取复用
     hit_count = 0
     miss_count = 0

@@ -1,10 +1,9 @@
-import type { AppMode, ChatMessage, Citation, Decision, DecisionCardData, MainTab, StreamDisplay } from '@/types'
+import type { HistoryControl } from '@/hooks/useConversationHistory'
+import type { AppMode, ChatMessage, Citation, Decision, MainTab, StreamDisplay } from '@/types'
 import type { CardType } from '@/lib/cardPrompts'
 import { Bot } from 'lucide-react'
 import { ChatView } from '@/components/chat/ChatView'
-import { TechnicalDashboard } from '@/components/technical/TechnicalDashboard'
-import { FundamentalDashboard } from '@/components/fundamental/FundamentalDashboard'
-import { MarketDashboard } from '@/components/market/MarketDashboard'
+import { lazy, Suspense } from 'react'
 import { cn } from '@/lib/utils'
 
 interface MainAreaProps {
@@ -19,6 +18,7 @@ interface MainAreaProps {
   conversationTitle: string | null
   /** 当前会话 id（流式等待提示条据此读取时序元信息） */
   conversationId: string | null
+  history: HistoryControl
   messages: ChatMessage[]
   streaming: StreamDisplay | null
   onSendMessage: (content: string) => void
@@ -26,24 +26,17 @@ interface MainAreaProps {
   onStopStream?: () => void
   /** HITL 中断后提交用户决策（resume 续流） */
   onResume: (decisions: Decision[]) => void
-  /** 主控台最近一次 composite_decision 的 card_data（目标价卡数据源） */
-  latestCardData: DecisionCardData | null
   /** 卡片「AI 分析」→ 右侧对话发起预设提问 */
   onAiAnalyze: (type: CardType) => void
   /** 点击信息来源 → 右侧新建内嵌 tab（仅分析模式生效） */
   onOpenSource: (citation: Citation) => void
 }
 
-/** 操盘模式顶部导航（spec R1）：技术面分析 / 基本面分析 / 市场概览 */
-const TRADING_TABS: { key: MainTab; label: string }[] = [
-  { key: 'technical', label: '技术面分析' },
-  { key: 'fundamental', label: '基本面分析' },
-  { key: 'market', label: '市场概览' },
+const ResearchBoard = lazy(() => import('@/components/research/ResearchBoard'))
+const tabs: { key: MainTab; label: string }[] = [
+  { key: 'fundamental', label: '财务与估值' },
+  { key: 'technical', label: '行情走势' },
 ]
-
-const PLACEHOLDER_TITLES: Partial<Record<MainTab, string>> = {
-  market: '市场概览',
-}
 
 export function MainArea({
   mode,
@@ -55,12 +48,12 @@ export function MainArea({
   onPanelToggle,
   conversationTitle,
   conversationId,
+  history,
   messages,
   streaming,
   onSendMessage,
   onStopStream,
   onResume,
-  latestCardData,
   onAiAnalyze,
   onOpenSource,
 }: MainAreaProps) {
@@ -71,6 +64,7 @@ export function MainArea({
         <ChatView
           conversationTitle={conversationTitle}
           conversationId={conversationId}
+          history={history}
           messages={messages}
           streaming={streaming}
           onSendMessage={onSendMessage}
@@ -84,14 +78,14 @@ export function MainArea({
     )
   }
 
-  // 操盘模式：顶部四 Tab + 视图切换（技术面/基本面/市场概览为看板）
+
   return (
     <main className="flex flex-1 min-w-0">
       <div className="flex flex-1 min-w-0 flex-col">
-        {/* 三 Tab 导航 + 右侧 AI 对话入口 */}
+        {/* 数据导航 + 右侧 AI 对话入口 */}
         <nav className="flex h-11 shrink-0 items-end gap-1 border-b border-[var(--color-border)] bg-[var(--color-bg-surface)] px-3">
           <div className="flex min-w-0 flex-1 items-end gap-1">
-            {TRADING_TABS.map((tab) => (
+            {tabs.map((tab) => (
               <button
                 key={tab.key}
                 onClick={() => onTabChange(tab.key)}
@@ -126,29 +120,10 @@ export function MainArea({
           </button>
         </nav>
 
-        {/* 视图映射：技术面/基本面/市场概览 → 五卡看板 */}
-        {activeTab === 'technical' ? (
-          <TechnicalDashboard symbol={symbol} onSymbolChange={onSymbolChange} latestCardData={latestCardData} onAiAnalyze={onAiAnalyze} />
-        ) : activeTab === 'fundamental' ? (
-          <FundamentalDashboard symbol={symbol} onSymbolChange={onSymbolChange} onAiAnalyze={onAiAnalyze} />
-        ) : activeTab === 'market' ? (
-          <MarketDashboard onAiAnalyze={onAiAnalyze} />
-        ) : (
-          <PlaceholderTab title={PLACEHOLDER_TITLES[activeTab] ?? '规划中'} />
-        )}
+        <Suspense fallback={<p className="p-6 text-sm">正在加载数据面板…</p>}>
+          <ResearchBoard {...{ activeTab, symbol, onSymbolChange, onAiAnalyze }} />
+        </Suspense>
       </div>
     </main>
-  )
-}
-
-/** 未落地 Tab 的占位页（基本面 / 市场概览） */
-function PlaceholderTab({ title }: { title: string }) {
-  return (
-    <div className="flex flex-1 items-center justify-center bg-transparent">
-      <div className="text-center">
-        <p className="text-xl font-medium text-[var(--color-text-primary)]">{title}</p>
-        <p className="mt-1 text-base text-gray-500">功能规划中，敬请期待</p>
-      </div>
-    </div>
   )
 }

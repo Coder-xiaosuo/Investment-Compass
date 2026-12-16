@@ -1,10 +1,10 @@
 import { useCallback } from 'react'
-import axios from 'axios'
+import { createApi } from '@/lib/http'
 
 /**
  * 基本面数据源调用（财务摘要 / 财务报表 / 估值）。
  * 对应 Python 8002 `/api/financial/*`、`/api/valuation`。
- * 后端失败时返回 null，调用方回退到 mock 数据。
+ * 业务错误返回 null，网络错误由调用方处理。
  */
 
 /** 财务摘要（最新一期） */
@@ -39,6 +39,26 @@ export interface FinancialReport {
   reports: FinancialAbstract[]  // 按 report_date DESC 排序
 }
 
+export interface ReportVersion {
+  source: string
+  published_at: string | null
+  publication_precision: 'day' | 'second' | 'unknown'
+  revised_at: string | null
+  observed_at: string
+  available_at: string
+  document_url: string | null
+  digest: string
+  revenue?: number
+  net_profit?: number
+  roe?: number
+}
+
+export interface DataQuality {
+  periods: string[]
+  counts: { daily: number; verified_valuations: number; reports: number; versions: number }
+  issues: { issue_type: string; trade_date: string | null; description: string; severity: string }[]
+}
+
 /** 估值数据 */
 export interface ValuationData {
   symbol: string
@@ -55,23 +75,9 @@ export interface ValuationData {
   source: string
 }
 
-const api = axios.create({
-  baseURL: '/api',
-  timeout: 45000,
-})
+const api = createApi(45000)
 
 export function useFundamentalApi() {
-  /** 最新一期财务摘要。后端失败 / error 字段时返回 null。 */
-  const fetchFinancialAbstract = useCallback(async (symbol: string): Promise<FinancialAbstract | null> => {
-    const res = await api.get<{ code: number; message: string; data: FinancialAbstract | null }>(
-      '/financial/abstract',
-      { params: { symbol } },
-    )
-    const data = res.data.data
-    if (res.data.code !== 0 || !data || (data as { error?: unknown }).error) return null
-    return data
-  }, [])
-
   /** 最近 4 期财务报表。后端失败 / reports 为空时返回 null。 */
   const fetchFinancialReport = useCallback(async (symbol: string): Promise<FinancialReport | null> => {
     const res = await api.get<{ code: number; message: string; data: FinancialReport | null }>(
@@ -98,9 +104,23 @@ export function useFundamentalApi() {
       { params: { symbol } },
     )
     const data = res.data.data
-    if (res.data.code !== 0 || !data || !data.symbol) return null
+    if (res.data.code !== 0 || !data || !data.symbol || !data.trade_date) return null
     return data
   }, [])
 
-  return { fetchFinancialAbstract, fetchFinancialReport, fetchValuation }
+  const fetchVersions = useCallback(async (symbol: string, period: string) => {
+    const { data } = await api.get<{ code: number; data: { versions: ReportVersion[] } | null }>(
+      '/financial/versions', { params: { symbol, report_date: period } },
+    )
+    return data.code === 0 && Array.isArray(data.data?.versions) ? data.data.versions : null
+  }, [])
+
+  const fetchQuality = useCallback(async (symbol: string) => {
+    const { data } = await api.get<{ code: number; data: DataQuality | null }>(
+      '/financial/quality', { params: { symbol } },
+    )
+    return data.code === 0 && data.data?.counts && Array.isArray(data.data.issues) ? data.data : null
+  }, [])
+
+  return { fetchFinancialReport, fetchValuation, fetchVersions, fetchQuality }
 }

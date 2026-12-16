@@ -1,4 +1,4 @@
-"""Advisory Agent Demo 测试脚本。
+"""Advisory Agent 集成测试脚本。
 
 直接调用 advisory 子 Agent 的内部 LangGraph（绕过主 Agent 编排），
 验证 Agentic RAG 流程（plan → retrieve → synthesize）能正常工作。

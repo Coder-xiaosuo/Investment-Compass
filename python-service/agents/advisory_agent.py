@@ -1,4 +1,4 @@
-"""Advisory CompiledSubAgent — 资讯问答子 Agent（Agentic RAG Demo）。
+"""Advisory CompiledSubAgent — 资讯问答子 Agent（Agentic RAG）。
 
 通过 CompiledSubAgent 机制注册到主 Agent。内部是一个 LangGraph 子图，
 实现轻量 Agentic RAG 单轮循环（plan → retrieve → synthesize，信息不足可回

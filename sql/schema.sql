@@ -6,10 +6,10 @@
 --
 -- 用途：审计 / 环境重建 / 与迁移链交叉核对。
 --
--- 收敛结果：42 张表 -> 17 张
+-- 收敛结果：42 张表 -> 17 张，V019 新增财报版本表后共 18 张
 --   移除 21 张 FinAgentOS 模拟交易平台遗留表（见 V016 迁移）。
 --   移除 4 张 LangGraph checkpoint 表（HITL 线程状态迁至 Redis，见 V018 迁移）。
---   保留 16 张业务表 + 1 张 data_quality_issue。
+--   保留 16 张业务表 + 1 张 data_quality_issue，另有财报版本表。
 --
 -- 数据来源：由 FinAgentOS 项目备份迁移而来（docker-compose.mysql.yml 挂载
 --          docker-entrypoint-initdb.d 导入），其中携带了大量与投资罗盘无关的
@@ -383,3 +383,20 @@ CREATE TABLE `watchlist` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='自选股表';
 
 
+CREATE TABLE IF NOT EXISTS stock_financial_version (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    symbol VARCHAR(20) NOT NULL,
+    report_date DATE NOT NULL,
+    source VARCHAR(40) NOT NULL,
+    published_at DATETIME(6) NULL,
+    publication_precision VARCHAR(12) NOT NULL,
+    revised_at DATETIME(6) NULL,
+    observed_at DATETIME(6) NOT NULL,
+    available_at DATETIME(6) NOT NULL,
+    availability_basis VARCHAR(30) NOT NULL,
+    document_url VARCHAR(1024) NULL,
+    digest CHAR(64) NOT NULL,
+    payload JSON NOT NULL,
+    UNIQUE KEY uk_report_version(symbol, report_date, source, digest),
+    KEY idx_report_visible(symbol, report_date, available_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

@@ -336,42 +336,11 @@
 
 #### GET `/api/chat/conversation/{conv_id}/message` — 获取消息列表
 
-**Query Parameters:**
+省略页码时返回最新 50 条，页内按序号升序展示。可用 `pageSize` 指定 1 到 100 条。若 `has_more` 为真，下一次使用 `before=next_before` 获取更早消息。旧客户端显式传 `page` 时从最早消息开始分页。两种分页参数互斥。
 
-| 参数 | 类型 | 必填 | 默认值 | 描述 |
-|------|------|------|--------|------|
-| `page` | int | 否 | 1 | 页码 |
-| `pageSize` | int | 否 | 30 | 每页条数，最大 100 |
+#### POST `/api/chat/conversation/{conv_id}/message/stream` — 流式发送消息
 
----
-
-#### POST `/api/chat/conversation/{conv_id}/message` — 发送消息
-
-**Request Body:**
-```json
-{
-  "content": "分析一下贵州茅台的走势",
-  "content_type": "text"
-}
-```
-
-触发 Agent 分析流程：意图识别 → 价值评估 → PA 技术分析 → 组合决策 → SSE 流式响应。
-
----
-
-#### POST `/api/chat/message` — 一键创建会话并发送消息
-
-**Request Body:**
-```json
-{
-  "content": "分析一下贵州茅台的走势",
-  "title": "茅台分析"
-}
-```
-
-自动创建新会话后立即发送消息。
-
----
+先创建会话，再提交 `{"content":"分析一下贵州茅台的走势"}`。收到人工确认请求后调用 `POST /api/chat/{conversation_id}/resume` 恢复。详见[流式协议](api-full-reference.md)。
 
 ### 1.6 Python 端 API 汇总
 
@@ -392,8 +361,8 @@
 | 13 | PUT | `/api/chat/conversation/{id}/archive` | 对话管理 | 前端 |
 | 14 | DELETE | `/api/chat/conversation/{id}` | 对话管理 | 前端 |
 | 15 | GET | `/api/chat/conversation/{id}/message` | 对话管理 | 前端 |
-| 16 | POST | `/api/chat/conversation/{id}/message` | 对话管理 | 前端 |
-| 17 | POST | `/api/chat/message` | 对话管理 | 前端 |
+| 16 | POST | `/api/chat/conversation/{id}/message/stream` | 对话管理 | 前端 |
+| 17 | POST | `/api/chat/{conversation_id}/resume` | 对话管理 | 前端 |
 
 ---
 
@@ -509,6 +478,8 @@
 ---
 
 ### 2.3 自选股管理 `WatchlistController`
+
+Java 统一管理写入。添加和移除共用六位证券代码和分组规则。省略分组只操作默认组。同组重复添加返回已有记录。
 
 #### GET `/api/watchlist/list` — 获取自选股列表
 

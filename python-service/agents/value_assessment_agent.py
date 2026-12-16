@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from contextvars import ContextVar
+from typing import Any, Optional
 
 from langchain.tools import tool
 from pydantic import BaseModel, Field
@@ -18,17 +19,16 @@ from shared.config import get_llm
 # ──────────────────────────────────────────────────────────────────────────────
 # 在线模式下为 None（工具取最新数据）；LLM 回测时由回测引擎在调用前注入
 # 历史时点 as_of，使 assess_value 拉取"当时已披露"的财务/估值数据。
-_backtest_asof: str | None = None
+_backtest_asof = ContextVar[str | None]("backtest_asof", default=None)
 
 
 def set_backtest_asof(as_of: str | None) -> None:
     """设置/清除回测时点上下文（as_of 为 None 时恢复在线模式）。"""
-    global _backtest_asof
-    _backtest_asof = as_of
+    _backtest_asof.set(as_of)
 
 
 def _get_backtest_asof() -> str | None:
-    return _backtest_asof
+    return _backtest_asof.get()
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -93,28 +93,27 @@ def assess_value(stock_identifier: str, stock_name: str = "") -> str:
         }, ensure_ascii=False)
 
     # ── 2. 数据收集 ──────────────────────────────────────────────────────────
-    from services.financial_data_service import get_financial_abstract, get_financial_report
-    from services.industry_service import get_industry
-    from services.valuation_service import get_valuation
+    from services.research_data import ResearchData
 
-    # 回测时点（LLM 回测注入的历史 as_of；在线为 None → 取最新）
-    as_of = _get_backtest_asof()
-
+    data = ResearchData(code, _get_backtest_asof())
     financial_abstract = None
     try:
-        financial_abstract = get_financial_abstract(code, as_of=as_of)
+        financial_abstract = data.financials()
     except Exception as e:
         logger.error("获取财务数据失败: %s, error=%s", code, e)
 
+    if not financial_abstract or financial_abstract.get("error") or financial_abstract.get("roe") is None:
+        return json.dumps({"stock_code": code, "error": True, "error_message": "缺少该时点财报或净资产收益率，无法评分"}, ensure_ascii=False)
+
     industry_info = None
     try:
-        industry_info = get_industry(code)
+        industry_info = data.industry()
     except Exception as e:
         logger.error("获取行业数据失败: %s, error=%s", code, e)
 
     valuation_data = None
     try:
-        valuation_data = get_valuation(code, as_of=as_of)
+        valuation_data = data.valuation()
     except Exception as e:
         logger.error("获取估值数据失败: %s, error=%s", code, e)
 
@@ -164,8 +163,8 @@ def assess_value(stock_identifier: str, stock_name: str = "") -> str:
             "industry": industry_name,
         }, ensure_ascii=False)
 
-    rule_total = score_result.get("total_score", 0.0)
-    rule_level = score_result.get("level", "差")
+    rule_total = score_result["total_score"]
+    rule_level = score_result["level"]
     dimensions = score_result.get("dimensions")
 
     # ── 5. 返回全量数据给子 Agent LLM ───────────────────────────────────────
@@ -242,11 +241,11 @@ async def run_value_assessment_llm(
 
     from shared.config import get_llm
 
-    set_backtest_asof(str(as_of) if as_of else None)
+    previous = _backtest_asof.set(str(as_of) if as_of else None)
     try:
         tool_json = assess_value.func(code, name)
     finally:
-        set_backtest_asof(None)
+        _backtest_asof.reset(previous)
 
     if not tool_json:
         return {
@@ -255,6 +254,10 @@ async def run_value_assessment_llm(
             "error": True,
             "error_message": f"assess_value 无返回: {code}",
         }
+
+    facts = _json.loads(tool_json)
+    if facts.get("error") or facts.get("blocked"):
+        return facts
 
     prompt = (
         VALUE_ASSESSMENT_SUBAGENT["system_prompt"]
@@ -272,7 +275,15 @@ async def run_value_assessment_llm(
     text = response.content if hasattr(response, "content") else str(response)
     try:
         parsed = _json.loads(_strip_code_fence(text))
-        return parsed if isinstance(parsed, dict) else {}
+        if not isinstance(parsed, dict):
+            return {}
+        valuation = facts.get("valuation_data") or {}
+        parsed["final_score"] = facts["rule_score"]
+        parsed["final_level"] = {"优质": "good", "良好": "fair", "一般": "average", "差": "poor"}[facts["rule_level"]]
+        parsed["valuation_missing"] = all(valuation.get(k) is None for k in ("pe_ttm", "pb"))
+        parsed["pe_ratio"] = valuation.get("pe_ttm")
+        parsed["pb_ratio"] = valuation.get("pb")
+        return parsed
     except (ValueError, TypeError):
         return _extract_valuation(
             {"messages": []}, code, name
@@ -288,7 +299,6 @@ VALUE_ASSESSMENT_SUBAGENT = {
     "description": "A 股价值评估：基于财务数据（ROE/PE/PB/负债率等）对股票进行估值打分，返回评分和等级",
     # 工具型结构化子 Agent：DeepSeek thinking 模式不支持 tool_choice，
     # 而 create_agent 对 response_format + tools 会强制 tool_choice → 必须关闭 thinking
-    "model": get_llm(enable_thinking=False),
     "system_prompt": """你是一个 A 股价值评估专家。你调用 `assess_value` 工具获取门控结果和规则评分，然后结合原始财务数据做定性分析，最终输出结构化的 ValuationResult。
 
 ## 工作流程
@@ -323,3 +333,8 @@ VALUE_ASSESSMENT_SUBAGENT = {
     "tools": [assess_value],
     "response_format": ValuationResult,
 }
+
+
+def build_value_assessment_agent() -> dict:
+    """Bind the current model when building the agent, never during module import."""
+    return {**VALUE_ASSESSMENT_SUBAGENT, "model": get_llm(enable_thinking=False)}

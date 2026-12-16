@@ -1,388 +1,28 @@
-"""Chat service — 对话与消息管理。"""
+"""Chat orchestration. Storage and transaction boundaries live in chat_repository."""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import time
-from datetime import datetime
-from typing import Any, AsyncGenerator, Optional
+from contextlib import aclosing
+from typing import AsyncGenerator, Optional
 
-from sqlalchemy import text
 from langchain_core.messages.utils import count_tokens_approximately
 
 from services import cancel_registry
-from shared.config import settings
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-
-
-from agents.exceptions import degraded_message
-
-logger = logging.getLogger(__name__)
-
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
+from services.chat_repository import (
+    append_message, archive_conversation, create_conversation, delete_conversation,
+    get_conversation, get_messages, list_conversations, rename_conversation, update_context_tokens,
 )
 
+__all__ = [
+    "archive_conversation", "create_conversation", "delete_conversation", "get_conversation",
+    "get_messages", "list_conversations", "rename_conversation",
+    "stream_agent_reply", "resume_agent_reply",
+]
 
-def _session() -> Session:
-    return Session(_engine)
-
-
-def _row_to_dict(row, cols: list[str]) -> dict[str, Any]:
-    d = {}
-    for col in cols:
-        val = getattr(row, col, None)
-        if isinstance(val, datetime):
-            val = val.strftime("%Y-%m-%d %H:%M:%S")
-        d[col] = val
-    return d
-
-
-def create_conversation(title: str = "新会话", kind: str = "analysis") -> dict:
-    session = _session()
-    try:
-        # 右侧对话（panel）默认标题："新对话 + 序号"（按同 kind 已有数量递增）
-        if kind == "panel" and title in ("", "新会话"):
-            count = session.execute(
-                text("SELECT COUNT(*) FROM conversation WHERE kind = :kind"),
-                {"kind": kind},
-            ).scalar() or 0
-            title = f"新对话 {count + 1}"
-        result = session.execute(
-            text("INSERT INTO conversation (title, status, kind) VALUES (:title, 1, :kind)"),
-            {"title": title, "kind": kind},
-        )
-        session.commit()
-        conv_id = result.lastrowid
-        row = session.execute(
-            text("SELECT * FROM conversation WHERE id = :cid"),
-            {"cid": conv_id},
-        ).fetchone()
-        cols = ["id", "title", "user_id", "status", "kind", "summary", "token_count", "message_count", "context_tokens", "created_at", "updated_at"]
-        return _row_to_dict(row, cols) if row else {"id": conv_id, "title": title, "status": 1, "kind": kind, "message_count": 0}
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
-def list_conversations(status: int = 1, kind: str | None = None) -> list[dict]:
-    session = _session()
-    try:
-        if kind:
-            rows = session.execute(
-                text("SELECT * FROM conversation WHERE status = :status AND kind = :kind ORDER BY updated_at DESC"),
-                {"status": status, "kind": kind},
-            ).fetchall()
-        else:
-            rows = session.execute(
-                text("SELECT * FROM conversation WHERE status = :status ORDER BY updated_at DESC"),
-                {"status": status},
-            ).fetchall()
-        cols = ["id", "title", "user_id", "status", "kind", "summary", "token_count", "message_count", "context_tokens", "created_at", "updated_at"]
-        return [_row_to_dict(r, cols) for r in rows]
-    finally:
-        session.close()
-
-
-def rename_conversation(conv_id: int, title: str) -> bool:
-    """重命名会话标题（右侧对话栏顶部 ✎ 编辑）。"""
-    session = _session()
-    try:
-        result = session.execute(
-            text("UPDATE conversation SET title = :t WHERE id = :cid"),
-            {"t": title, "cid": conv_id},
-        )
-        session.commit()
-        return result.rowcount > 0
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
-def get_conversation(conv_id: int) -> Optional[dict]:
-    session = _session()
-    try:
-        row = session.execute(
-            text("SELECT * FROM conversation WHERE id = :cid"),
-            {"cid": conv_id},
-        ).fetchone()
-        if not row:
-            return None
-        cols = ["id", "title", "user_id", "status", "kind", "summary", "token_count", "message_count", "context_tokens", "created_at", "updated_at"]
-        return _row_to_dict(row, cols)
-    finally:
-        session.close()
-
-
-def archive_conversation(conv_id: int) -> bool:
-    session = _session()
-    try:
-        result = session.execute(
-            text("UPDATE conversation SET status = 2 WHERE id = :cid"),
-            {"cid": conv_id},
-        )
-        session.commit()
-        return result.rowcount > 0
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
-def delete_conversation(conv_id: int) -> bool:
-    session = _session()
-    try:
-        session.execute(
-            text("DELETE FROM message WHERE conversation_id = :cid"),
-            {"cid": conv_id},
-        )
-        result = session.execute(
-            text("DELETE FROM conversation WHERE id = :cid"),
-            {"cid": conv_id},
-        )
-        session.commit()
-        return result.rowcount > 0
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
-def get_messages(conv_id: int, page: int = 1, page_size: int = 30) -> dict:
-    session = _session()
-    try:
-        offset = (page - 1) * page_size
-        rows = session.execute(
-            text("SELECT * FROM message WHERE conversation_id = :cid ORDER BY sequence ASC LIMIT :lim OFFSET :off"),
-            {"cid": conv_id, "lim": page_size, "off": offset},
-        ).fetchall()
-        total = session.execute(
-            text("SELECT COUNT(*) FROM message WHERE conversation_id = :cid"),
-            {"cid": conv_id},
-        ).scalar()
-        cols = ["id", "conversation_id", "role", "content", "content_type", "card_data", "token_count", "sequence", "parent_id", "tool_name", "tool_result", "created_at"]
-        items = [_row_to_dict(r, cols) for r in rows]
-        return {"items": items, "total": total, "page": page, "page_size": page_size}
-    finally:
-        session.close()
-
-
-def send_message(conv_id: int, content: str, content_type: str = "text") -> dict:
-    session = _session()
-    try:
-        result = session.execute(
-            text("SELECT MAX(sequence) FROM message WHERE conversation_id = :cid"),
-            {"cid": conv_id},
-        ).scalar()
-        max_seq = result if result is not None else 0
-        new_seq = max_seq + 1
-
-        result = session.execute(
-            text("""
-                INSERT INTO message (conversation_id, role, content, content_type, sequence)
-                VALUES (:cid, 'user', :content, :ctype, :seq)
-            """),
-            {"cid": conv_id, "content": content, "ctype": content_type, "seq": new_seq},
-        )
-        session.commit()
-        user_msg_id = result.lastrowid
-
-        _auto_update_title(conv_id, content)
-
-        user_msg = session.execute(
-            text("SELECT * FROM message WHERE id = :mid"),
-            {"mid": user_msg_id},
-        ).fetchone()
-        msg_cols = ["id", "conversation_id", "role", "content", "content_type", "card_data", "token_count", "sequence", "parent_id", "tool_name", "tool_result", "created_at"]
-
-        assistant_msg = _agent_reply(conv_id, user_msg_id, content)
-
-        return {
-            "user_message": _row_to_dict(user_msg, msg_cols) if user_msg else None,
-            "assistant_message": assistant_msg,
-        }
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
-def create_and_send(content: str, title: str | None = None) -> dict:
-    if not title:
-        title = "新会话"
-    conv = create_conversation(title)
-    conv_id = conv["id"]
-    msg_result = send_message(conv_id, content)
-    return {
-        "conversation": conv,
-        "user_message": msg_result["user_message"],
-        "assistant_message": msg_result["assistant_message"],
-    }
-
-
-def _auto_update_title(conv_id: int, content: str) -> None:
-    session = _session()
-    try:
-        row = session.execute(
-            text("SELECT title FROM conversation WHERE id = :cid"),
-            {"cid": conv_id},
-        ).fetchone()
-        if row and row.title == "新会话":
-            new_title = content[:20]
-            if len(content) > 20:
-                new_title += "..."
-            session.execute(
-                text("UPDATE conversation SET title = :t, message_count = message_count + 1 WHERE id = :cid"),
-                {"t": new_title, "cid": conv_id},
-            )
-            session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
-def _agent_reply(conv_id: int, user_msg_id: int, user_content: str) -> dict:
-    session = _session()
-    try:
-        result = session.execute(
-            text("SELECT MAX(sequence) FROM message WHERE conversation_id = :cid"),
-            {"cid": conv_id},
-        ).scalar()
-        max_seq = result if result is not None else 0
-        new_seq = max_seq + 1
-
-        # ── Phase 1: 优先使用主 Agent ───────────────────────────────────────────
-        main_content = None
-
-        try:
-            from agents.main_agent import ainvoke as main_ainvoke
-            import asyncio
-
-            main_result = asyncio.run(main_ainvoke(user_content))
-
-            error_ctx = main_result.get("error_context")
-            if not error_ctx:
-                main_content = main_result.get("content", "")
-            else:
-                logger.warning(
-                    "Main agent returned error, falling back: %s",
-                    error_ctx.get("detail", ""),
-                )
-        except Exception as e:
-            logger.warning("Main agent call failed, falling back: %s", e, exc_info=True)
-
-        # ── Phase 2: 主 Agent 成功 → 使用主 Agent 结果 ────────────────────────
-        if main_content:
-            response_content = main_content
-            response_content_type = "text"
-            response_card_data = None
-        else:
-            # ── Phase 3: 主 Agent 不可用 → 标准降级提示 ─────────────────────────
-            error_code = "agent_unavailable"
-            if error_ctx:
-                error_code = error_ctx.get("code", "agent_unavailable")
-            response_content = degraded_message(error_code)
-            response_content_type = "text"
-            response_card_data = None
-
-        card_data_json = json.dumps(response_card_data) if response_card_data else None
-
-        result = session.execute(
-            text("""
-                INSERT INTO message (conversation_id, role, content, content_type, sequence, parent_id, card_data)
-                VALUES (:cid, 'assistant', :content, :ctype, :seq, :pid, :card_data)
-            """),
-            {
-                "cid": conv_id,
-                "content": response_content,
-                "ctype": response_content_type,
-                "seq": new_seq,
-                "pid": user_msg_id,
-                "card_data": card_data_json,
-            },
-        )
-        session.commit()
-        assistant_id = result.lastrowid
-
-        session.execute(
-            text("UPDATE conversation SET message_count = message_count + 1 WHERE id = :cid"),
-            {"cid": conv_id},
-        )
-        session.commit()
-
-        msg = session.execute(
-            text("SELECT * FROM message WHERE id = :mid"),
-            {"mid": assistant_id},
-        ).fetchone()
-        cols = ["id", "conversation_id", "role", "content", "content_type", "card_data", "token_count", "sequence", "parent_id", "tool_name", "tool_result", "created_at"]
-        return _row_to_dict(msg, cols) if msg else {}
-    except Exception as e:
-        logger.error(f"Agent reply failed: {e}", exc_info=True)
-        session.rollback()
-        return _fallback_reply(conv_id, user_msg_id, user_content)
-    finally:
-        session.close()
-
-
-def _fallback_reply(conv_id: int, user_msg_id: int, user_content: str) -> dict:
-    session = _session()
-    try:
-        result = session.execute(
-            text("SELECT MAX(sequence) FROM message WHERE conversation_id = :cid"),
-            {"cid": conv_id},
-        ).scalar()
-        max_seq = result if result is not None else 0
-        new_seq = max_seq + 1
-
-        # 最终降级：使用标准错误提示
-        reply_text = degraded_message("agent_unavailable")
-
-        result = session.execute(
-            text("""
-                INSERT INTO message (conversation_id, role, content, content_type, sequence, parent_id)
-                VALUES (:cid, 'assistant', :content, 'text', :seq, :pid)
-            """),
-            {"cid": conv_id, "content": reply_text, "seq": new_seq, "pid": user_msg_id},
-        )
-        session.commit()
-        assistant_id = result.lastrowid
-
-        session.execute(
-            text("UPDATE conversation SET message_count = message_count + 1 WHERE id = :cid"),
-            {"cid": conv_id},
-        )
-        session.commit()
-
-        msg = session.execute(
-            text("SELECT * FROM message WHERE id = :mid"),
-            {"mid": assistant_id},
-        ).fetchone()
-        cols = ["id", "conversation_id", "role", "content", "content_type", "card_data", "token_count", "sequence", "parent_id", "tool_name", "tool_result", "created_at"]
-        return _row_to_dict(msg, cols) if msg else {}
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
-# ── 流式对话（SSE） ───────────────────────────────────────────────────────────
+logger = logging.getLogger(__name__)
 
 
 def _estimate_tokens(content: str) -> int:
@@ -401,100 +41,9 @@ def _estimate_tokens(content: str) -> int:
         return max(1, len(content) // 2)
 
 
-def _insert_message(
-    conv_id: int,
-    role: str,
-    content: str,
-    content_type: str = "text",
-    parent_id: Optional[int] = None,
-    card_data: Optional[dict] = None,
-    token_count: Optional[int] = None,
-) -> int:
-    """插入一条消息，自动分配 sequence，更新 conversation.message_count。
-
-    幂等性：同 (conversation_id, sequence) 已存在（重放/并发）时直接复用
-    已有行 id，不重复插入也不重复计数；并发兜底由 UNIQUE 约束 + 
-    ON DUPLICATE KEY UPDATE 保证。
-
-    Args:
-        token_count: 该条消息的 token 数（None 表示不写入，用于存量消息）。
-            传入时同时累加到 conversation.token_count（会话上下文总用量）。
-    """
-    session = _session()
-    try:
-        max_seq = session.execute(
-            text("SELECT MAX(sequence) FROM message WHERE conversation_id = :cid"),
-            {"cid": conv_id},
-        ).scalar()
-        new_seq = (max_seq or 0) + 1
-
-        # 幂等重放：该序号消息已存在则直接返回（避免重复计数）
-        existing = session.execute(
-            text("SELECT id FROM message WHERE conversation_id = :cid AND sequence = :seq"),
-            {"cid": conv_id, "seq": new_seq},
-        ).fetchone()
-        if existing:
-            return int(existing[0])
-
-        card_data_json = json.dumps(card_data, ensure_ascii=False) if card_data else None
-
-        result = session.execute(
-            text("""
-                INSERT INTO message (conversation_id, role, content, content_type, sequence, parent_id, card_data, token_count)
-                VALUES (:cid, :role, :content, :ctype, :seq, :pid, :card_data, :tok)
-                ON DUPLICATE KEY UPDATE id = id
-            """),
-            {
-                "cid": conv_id,
-                "role": role,
-                "content": content,
-                "ctype": content_type,
-                "seq": new_seq,
-                "pid": parent_id,
-                "card_data": card_data_json,
-                "tok": token_count if token_count is not None else 0,
-            },
-        )
-        session.commit()
-        msg_id = result.lastrowid
-
-        session.execute(
-            text("""
-                UPDATE conversation
-                SET message_count = message_count + 1,
-                    token_count = token_count + :tok
-                WHERE id = :cid
-            """),
-            {"cid": conv_id, "tok": token_count if token_count is not None else 0},
-        )
-        session.commit()
-        return msg_id
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
-
-
 def _sse_event(data: dict) -> str:
     """构造 SSE 事件字符串。"""
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
-def _update_context_tokens(conv_id: int, context_tokens: int) -> None:
-    """落库会话当前上下文占用（真实模型 input_tokens）。"""
-    session = _session()
-    try:
-        session.execute(
-            text("UPDATE conversation SET context_tokens = :tok WHERE id = :cid"),
-            {"tok": int(context_tokens), "cid": conv_id},
-        )
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
 
 
 def _persist_assistant_turn(
@@ -537,7 +86,7 @@ def _persist_assistant_turn(
     if user_interrupted:
         card_data = {**(card_data or {}), "user_interrupted": True}
 
-    _insert_message(
+    append_message(
         conv_id,
         "assistant",
         full_content,
@@ -550,7 +99,7 @@ def _persist_assistant_turn(
     # 落库真实上下文占用（最后一次模型调用的 input_tokens）
     if context_tokens is not None:
         try:
-            _update_context_tokens(conv_id, context_tokens)
+            update_context_tokens(conv_id, context_tokens)
         except Exception as e:
             logger.warning("更新 context_tokens 失败: %s", e)
 
@@ -680,8 +229,7 @@ async def stream_agent_reply(
     INTERRUPTED 严格区分，不可作为 resume 目标，从而保证前端刷新后不丢整轮结果。
     """
     # 1. 存用户消息 + 自动更新标题
-    _insert_message(conv_id, "user", user_content, token_count=_estimate_tokens(user_content))
-    _auto_update_title(conv_id, user_content)
+    append_message(conv_id, "user", user_content, token_count=_estimate_tokens(user_content))
 
     # 软取消基准：只有晚于本轮开始的标记才算本轮的有效取消信号，
     # 避免上一轮迟到的标记误杀刚启动的新一轮
@@ -699,7 +247,61 @@ async def stream_agent_reply(
             logger.warning("get_or_create_thread 失败，本线程无法 resume: %s", e)
             thread_id = None
 
-    # 3. 流式主 Agent 回复（结构化事件流）
+    async with aclosing(_stream_turn(conv_id, user_content, thread_id, chunk_size, interval_s, round_started_at_ms)) as stream:
+        async for frame in stream:
+            yield frame
+
+
+async def resume_agent_reply(
+    conversation_id: int,
+    decisions: list[dict],
+    chunk_size: int = 8,
+    interval_s: float = 0.015,
+) -> AsyncGenerator[str, None]:
+    """恢复 HITL 中断的分析流：提交用户决策后 SSE 续流。
+
+    从 agent_threads 表取该会话最近一条 INTERRUPTED 线程，用
+    ``Command(resume={"decisions": decisions})`` 续流同一线程。
+
+    Args:
+        conversation_id: 会话 ID。
+        decisions: 用户决策列表，如 [{"type": "approve"}] /
+            [{"type": "reject"}] / [{"type": "respond", "content": ...}]。
+        chunk_size: 每个 SSE chunk 聚合的 token 数（默认 8）。
+        interval_s: chunk 间最小间隔秒（默认 15ms）。
+
+    Yields:
+        与 stream_agent_reply 相同格式的 SSE 事件字符串。
+        无中断线程时产出 {"type": "error", "message": ...} 后结束。
+    """
+    from services import thread_service
+
+    # 1. 定位可续流线程（优先会话绑定线程，其次最近 INTERRUPTED）；
+    #    无则产出错误事件并结束
+    thread_id = thread_service.get_resumable_thread(conversation_id)
+    if not thread_id:
+        yield _sse_event({
+            "type": "error",
+            "message": "没有可恢复的中断分析，请重新发起分析",
+        })
+        return
+
+    async with aclosing(_stream_turn(
+        conversation_id, "", thread_id, chunk_size, interval_s, time.time() * 1000, decisions,
+    )) as stream:
+        async for frame in stream:
+            yield frame
+
+
+async def _stream_turn(
+    conv_id: int, user_content: str, thread_id: str | None, chunk_size: int,
+    interval_s: float, round_started_at_ms: float, decisions: list[dict] | None = None,
+) -> AsyncGenerator[str, None]:
+    """Initial and resumed streams share event delivery and persistence.
+
+    A resumed turn interrupted again must wait for the next decision before saving.
+    """
+    from services import thread_service
     from agents.main_agent import astream_agent_events
 
     buffer: list[str] = []
@@ -723,6 +325,7 @@ async def stream_agent_reply(
         async for event in astream_agent_events(
             user_content,
             thread_id=thread_id,
+            resume_decisions=decisions,
             should_stop=lambda: cancel_registry.is_cancelled(conv_id, round_started_at_ms),
         ):
             if event.get("type") == "cancelled":
@@ -797,15 +400,32 @@ async def stream_agent_reply(
         cancelled = True
         raise
     except Exception as e:
-        logger.error("Stream reply failed: %s", e, exc_info=True)
-        yield _sse_event({"type": "chunk", "chunk": degraded_message("agent_error", detail=str(e))})
+        status = getattr(e, "status_code", None)
+        message = {
+            401: "模型密钥无效，请检查系统设置。",
+            402: "模型账户余额不足，请核对账户额度后重试。",
+            429: "模型服务达到请求或额度限制，请稍后重试。",
+        }.get(status, "模型调用失败，请检查服务配置后重试。")
+        if str(e) == "MODEL_UNCONFIGURED":
+            message = "尚未配置模型密钥，请先在系统设置中配置。"
+        logger.error("模型调用失败 %s HTTP %s", type(e).__name__, status)
+        if thread_id:
+            try:
+                thread_service.mark_cancelled(thread_id)
+            except Exception as cleanup_error:
+                logger.warning("更新失败线程状态时发生异常 %s", type(cleanup_error).__name__)
+        if buffer:
+            yield _sse_event({"type": "chunk", "chunk": "".join(buffer)})
+        yield _sse_event({"type": "chunk", "chunk": message, "error": True, "status": status})
+        yield _sse_event({"done": True, "failed": True})
+        return
     finally:
         if cancelled:
             # 断连分支内任何 await 都会被立即取消，因此此处只用全同步实现。
             # user_interrupted 走同步标记读取：硬中断若由「打断等待期间再次点击」
             # 触发，此前已写入软取消标记，据此仍能在消息上打上「用户手动中断」。
             try:
-                if _persist_assistant_turn(
+                if not (decisions is not None and interrupted) and _persist_assistant_turn(
                     conv_id,
                     "".join(full_parts),
                     trace,
@@ -825,7 +445,7 @@ async def stream_agent_reply(
             _finalize_cancelled_stream(thread_id, interrupted)
 
     # 3. 存助手消息（若主 Agent 有输出）；有 trace/结果时落复合卡片数据
-    if _persist_assistant_turn(
+    if not (decisions is not None and interrupted) and _persist_assistant_turn(
         conv_id,
         "".join(full_parts),
         trace,
@@ -864,199 +484,4 @@ async def stream_agent_reply(
             logger.warning("更新线程状态失败（thread_id=%s）: %s", thread_id, e)
 
     # 5. 结束事件
-    yield _sse_event({"done": True})
-
-
-async def resume_agent_reply(
-    conversation_id: int,
-    decisions: list[dict],
-    chunk_size: int = 8,
-    interval_s: float = 0.015,
-) -> AsyncGenerator[str, None]:
-    """恢复 HITL 中断的分析流：提交用户决策后 SSE 续流。
-
-    从 agent_threads 表取该会话最近一条 INTERRUPTED 线程，用
-    ``Command(resume={"decisions": decisions})`` 续流同一线程。
-
-    Args:
-        conversation_id: 会话 ID。
-        decisions: 用户决策列表，如 [{"type": "approve"}] /
-            [{"type": "reject"}] / [{"type": "respond", "content": ...}]。
-        chunk_size: 每个 SSE chunk 聚合的 token 数（默认 8）。
-        interval_s: chunk 间最小间隔秒（默认 15ms）。
-
-    Yields:
-        与 stream_agent_reply 相同格式的 SSE 事件字符串。
-        无中断线程时产出 {"type": "error", "message": ...} 后结束。
-    """
-    from services import thread_service
-
-    # 1. 定位可续流线程（优先会话绑定线程，其次最近 INTERRUPTED）；
-    #    无则产出错误事件并结束
-    thread_id = thread_service.get_resumable_thread(conversation_id)
-    if not thread_id:
-        yield _sse_event({
-            "type": "error",
-            "message": "没有可恢复的中断分析，请重新发起分析",
-        })
-        return
-
-    # 2. resume 续流（事件格式与 stream_agent_reply 一致）
-    from agents.main_agent import astream_agent_events
-
-    # 软取消基准（同 stream 路径）：只有晚于本轮开始的标记才生效
-    round_started_at_ms = time.time() * 1000
-
-    buffer: list[str] = []
-    full_parts: list[str] = []
-    trace: list[dict] = []
-    subagent_result: dict | None = None
-    card_symbol = ""
-    card_stock_name = ""
-    card_subagent = ""
-    interrupted = False
-    # 软取消命中标记：用户在续流进行中发来新消息 → 检查点主动退出（非 abort）
-    soft_cancelled = False
-    # 真实上下文用量（同 stream 路径）
-    context_tokens: Optional[int] = None
-    usage_total_tokens: Optional[int] = None
-    # 客户端断连标记：finally 中据此决定是否执行断连落库收尾
-    cancelled = False
-
-    try:
-        async for event in astream_agent_events(
-            "",
-            thread_id=thread_id,
-            resume_decisions=decisions,
-            should_stop=lambda: cancel_registry.is_cancelled(conversation_id, round_started_at_ms),
-        ):
-            if event.get("type") == "cancelled":
-                # 软取消命中：冲刷待发 token 后透传，随后正常落库收尾
-                soft_cancelled = True
-                if buffer:
-                    yield _sse_event({"type": "chunk", "chunk": "".join(buffer)})
-                    buffer.clear()
-                yield _sse_event(event)
-                continue
-            if event.get("type") == "token":
-                full_parts.append(event["content"])
-                buffer.append(event["content"])
-                if len(buffer) >= chunk_size:
-                    yield _sse_event({"type": "chunk", "chunk": "".join(buffer)})
-                    buffer.clear()
-                    await asyncio.sleep(interval_s)
-            elif event.get("type") == "usage":
-                context_tokens = event.get("input_tokens") or context_tokens
-                usage_total_tokens = event.get("total_tokens") or usage_total_tokens
-                yield _sse_event(event)
-            elif event.get("type") == "done":
-                # agent 层结束事件：不透传，结尾统一发 {"done": true}
-                interrupted = bool(event.get("interrupted", False))
-            else:
-                # 收集持久化所需数据（技术面 stage / 结构化结果）
-                if event.get("type") == "stage":
-                    if event.get("status") == "done":
-                        entry: dict = {"stage": event.get("stage"), "status": "done"}
-                        if event.get("score") is not None:
-                            entry["score"] = event["score"]
-                        if event.get("direction") is not None:
-                            entry["direction"] = event["direction"]
-                        trace.append(entry)
-                    if event.get("stock_code"):
-                        card_symbol = card_symbol or event["stock_code"]
-                    if event.get("stock_name"):
-                        card_stock_name = card_stock_name or event["stock_name"]
-                    if event.get("subagent"):
-                        card_subagent = card_subagent or event["subagent"]
-                elif event.get("type") == "subagent_result":
-                    subagent_result = event.get("result")
-                    if event.get("subagent"):
-                        card_subagent = event["subagent"]
-                    if subagent_result:
-                        card_symbol = card_symbol or subagent_result.get("stock_code", "")
-                        card_stock_name = card_stock_name or subagent_result.get("stock_name", "")
-
-                # 非 token 事件：先冲刷待发 token，再透传
-                if buffer:
-                    yield _sse_event({"type": "chunk", "chunk": "".join(buffer)})
-                    buffer.clear()
-                    await asyncio.sleep(interval_s)
-                # HITL 中断事件必须带 thread_id，供前端 resume 使用
-                if event.get("type") == "interrupt" and thread_id:
-                    event = {**event, "thread_id": thread_id}
-                yield _sse_event(event)
-        if buffer:
-            yield _sse_event({"type": "chunk", "chunk": "".join(buffer)})
-            buffer.clear()
-            await asyncio.sleep(interval_s)
-    except (asyncio.CancelledError, GeneratorExit):
-        # 客户端断连：向上传播，先经 finally 落库续流已产出内容
-        cancelled = True
-        raise
-    except Exception as e:
-        logger.error("Resume stream failed: %s", e, exc_info=True)
-        yield _sse_event({"type": "chunk", "chunk": degraded_message("agent_error", detail=str(e))})
-    finally:
-        if cancelled:
-            # 再次中断 → 本轮仍等待用户决策，维持 INTERRUPTED 且不落库；
-            # 否则落库已产出内容并标记 CANCELLED。
-            if not interrupted:
-                try:
-                    if _persist_assistant_turn(
-                        conversation_id,
-                        "".join(full_parts),
-                        trace,
-                        subagent_result,
-                        card_symbol,
-                        card_stock_name,
-                        card_subagent,
-                        context_tokens,
-                        usage_total_tokens,
-                        user_interrupted=cancel_registry.is_cancelled_local(
-                            conversation_id, round_started_at_ms
-                        ),
-                    ):
-                        logger.info("断连落库完成（resume）：conversation_id=%s", conversation_id)
-                except Exception as e:
-                    logger.warning(
-                        "断连落库失败（resume，conversation_id=%s）: %s", conversation_id, e
-                    )
-            _finalize_cancelled_stream(thread_id, interrupted)
-
-    # 2.5 存助手消息（续流产出；若再次中断则不落库，等待新一轮决策）
-    if not interrupted and _persist_assistant_turn(
-        conversation_id,
-        "".join(full_parts),
-        trace,
-        subagent_result,
-        card_symbol,
-        card_stock_name,
-        card_subagent,
-        context_tokens,
-        usage_total_tokens,
-        user_interrupted=soft_cancelled,
-    ):
-        # 经验写回路异步触发（复盘→提升，失败不影响响应）
-        try:
-            from services.experience_loop_service import run_experience_loop
-            asyncio.create_task(asyncio.to_thread(run_experience_loop))
-        except Exception:
-            logger.warning("experience loop trigger failed", exc_info=True)
-
-    # 3. 线程状态落库：resume 后再次中断 → 保持 INTERRUPTED；软取消 → CANCELLED；
-    #    否则 → DONE
-    if soft_cancelled:
-        await cancel_registry.clear(conversation_id)
-        logger.info("软取消收尾（resume）：conversation_id=%s thread_id=%s", conversation_id, thread_id)
-    try:
-        if interrupted:
-            thread_service.mark_interrupted(thread_id)
-        elif soft_cancelled:
-            thread_service.mark_cancelled(thread_id)
-        else:
-            thread_service.mark_done(thread_id)
-    except Exception as e:
-        logger.warning("更新线程状态失败（thread_id=%s）: %s", thread_id, e)
-
-    # 4. 结束事件
     yield _sse_event({"done": True})

@@ -1,7 +1,7 @@
 export type AppMode = 'analysis' | 'trading'
 
-/** 操盘模式主区域顶部 Tab：技术面 / 基本面 / 市场概览 */
-export type MainTab = 'technical' | 'fundamental' | 'market'
+/** 数据页顶部标签 */
+export type MainTab = 'technical' | 'fundamental'
 
 export interface Conversation {
   id: string
@@ -243,25 +243,7 @@ export interface GeneralSettingsView {
   structure_flip_cooldown_bars?: number
 }
 
-export interface FeishuSettingsView {
-  enabled?: boolean
-  webhook_url_masked?: string
-  webhook_url_set?: boolean
-  secret_masked?: string
-  secret_set?: boolean
-  app_secret_masked?: string
-  app_secret_set?: boolean
-  app_id?: string
-  notify_on_order_only?: boolean
-}
-
 export interface TushareSettingsView {
-  token_masked?: string
-  token_set?: boolean
-}
-
-export interface PushplusSettingsView {
-  enabled?: boolean
   token_masked?: string
   token_set?: boolean
 }
@@ -277,9 +259,7 @@ export interface SettingsView {
   version: number
   provider: ProviderSettingsView
   general: GeneralSettingsView
-  feishu: FeishuSettingsView
   tushare: TushareSettingsView
-  pushplus: PushplusSettingsView
   scheduler: SchedulerSettingsView
 }
 
@@ -321,21 +301,7 @@ export interface GeneralSettingsPatch {
   [key: string]: any
 }
 
-export interface FeishuSettingsPatch {
-  enabled?: boolean | null
-  webhook_url?: string | null
-  secret?: string | null
-  app_id?: string | null
-  app_secret?: string | null
-  notify_on_order_only?: boolean | null
-}
-
 export interface TushareSettingsPatch {
-  token?: string | null
-}
-
-export interface PushplusSettingsPatch {
-  enabled?: boolean | null
   token?: string | null
 }
 
@@ -350,9 +316,7 @@ export interface SchedulerSettingsPatch {
 export interface SettingsPatch {
   provider?: ProviderSettingsPatch
   general?: GeneralSettingsPatch
-  feishu?: FeishuSettingsPatch
   tushare?: TushareSettingsPatch
-  pushplus?: PushplusSettingsPatch
   scheduler?: SchedulerSettingsPatch
 }
 
@@ -370,17 +334,4 @@ export interface ValidateLlmResult {
   usage: TokenUsage
   message: string
   raw?: Record<string, any> | null
-}
-
-export interface NotificationTestParams {
-  webhook_url?: string
-  secret?: string
-  token?: string
-}
-
-export interface TestNotificationResult {
-  ok: boolean
-  latency_ms: number
-  type: 'feishu' | 'pushplus'
-  message: string
 }

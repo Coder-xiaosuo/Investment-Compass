@@ -9,7 +9,7 @@ import com.xiaosuo.investmentcompass.mapper.WatchlistMapper;
 import com.xiaosuo.investmentcompass.model.MarketData;
 import com.xiaosuo.investmentcompass.model.StockMetadata;
 import com.xiaosuo.investmentcompass.model.Watchlist;
-import jakarta.annotation.Resource;
+import lombok.RequiredArgsConstructor;
 import lombok.Data;
 import org.springframework.stereotype.Service;
 
@@ -17,7 +17,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.Locale;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.annotation.Transactional;
 import java.util.stream.Collectors;
 
 /**
@@ -27,16 +29,14 @@ import java.util.stream.Collectors;
  * 列表返回时联动股票名称与最新行情（收盘价、涨跌幅、前收盘价）。
  */
 @Service
+@RequiredArgsConstructor
 public class WatchlistService {
 
-    @Resource
-    private  WatchlistMapper watchlistMapper;
+    private final WatchlistMapper watchlistMapper;
 
-    @Resource
-    private  StockMetadataMapper stockMetadataMapper;
+    private final StockMetadataMapper stockMetadataMapper;
 
-    @Resource
-    private  MarketDataMapper marketDataMapper;
+    private final MarketDataMapper marketDataMapper;
 
     /**
      * 获取所有自选股列表（含股票名称与最新行情）
@@ -47,15 +47,14 @@ public class WatchlistService {
      */
     public List<WatchlistQuote> list() {
         QueryWrapper queryWrapper = QueryWrapper.create()
-                .orderBy(Watchlist::getSortOrder, true);
+                .orderBy(Watchlist::getSortOrder, true).orderBy(Watchlist::getId, true);
         List<Watchlist> watchlists = watchlistMapper.selectListByQuery(queryWrapper);
         if (watchlists.isEmpty()) {
             return Collections.emptyList();
         }
 
         List<String> symbols = watchlists.stream()
-                .map(Watchlist::getSymbol)
-                .collect(Collectors.toList());
+                .flatMap(w -> aliases(w.getSymbol()).stream()).distinct().toList();
         List<MarketData> quotes = marketDataMapper.selectLatestQuote(symbols);
         Map<String, MarketData> quoteMap = quotes.stream()
                 .collect(Collectors.toMap(
@@ -68,7 +67,7 @@ public class WatchlistService {
                 .map(w -> {
                     WatchlistQuote quote = new WatchlistQuote();
                     quote.setId(w.getId());
-                    quote.setSymbol(w.getSymbol());
+                    quote.setSymbol(aliases(w.getSymbol()).getFirst());
                     quote.setSymbolName(w.getSymbolName());
                     quote.setGroupName(w.getGroupName());
                     quote.setSortOrder(w.getSortOrder());
@@ -76,14 +75,16 @@ public class WatchlistService {
                     quote.setCreatedAt(w.getCreatedAt());
                     quote.setUpdatedAt(w.getUpdatedAt());
 
-                    MarketData md = quoteMap.get(w.getSymbol());
+                    MarketData md = aliases(w.getSymbol()).stream().map(quoteMap::get)
+                            .filter(java.util.Objects::nonNull)
+                            .max(java.util.Comparator.comparing(MarketData::getTradeDate)).orElse(null);
                     if (md != null) {
                         quote.setClose(md.getClose());
                         quote.setChangePct(md.getPctChg());
                         quote.setTradeDate(md.getTradeDate());
                         Double close = md.getClose();
                         Double pct = md.getPctChg();
-                        if (close != null && pct != null) {
+                        if (close != null && pct != null && pct > -100) {
                             quote.setPreClose(close / (1 + pct / 100));
                         }
                     }
@@ -92,64 +93,66 @@ public class WatchlistService {
                 .collect(Collectors.toList());
     }
 
-    /**
-     * 添加自选股
-     * <p>
-     * 如果未指定分组名称，则默认放入"默认"分组。
-     * 同一分组下不允许重复添加同一股票。
-     *
-     * @param symbol   股票代码
-     * @param groupName 分组名称
-     * @return 添加后的自选股记录
-     * @throws BusinessException 如果该自选股已存在
-     */
-    public Watchlist add(String symbol, String groupName) {
-        if (symbol == null || symbol.isBlank()) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "股票代码不能为空");
+    // 兼容旧库的交易所后缀。新增记录统一用六位代码，保留前导零。
+    private static List<String> aliases(String symbol) {
+        String value = symbol == null ? "" : symbol.strip().toUpperCase(Locale.ROOT);
+        if (!value.matches("[0-9]{6}(\\.(SH|SZ|BJ))?")) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "股票代码须为六位数字，可带交易所后缀");
         }
-        symbol = symbol.trim();
-
-        if (groupName == null || groupName.isBlank()) {
-            groupName = "默认";
+        String code = value.substring(0, 6);
+        String suffix = switch (code.charAt(0)) {
+            case '4', '8', '9' -> ".BJ";
+            case '5', '6' -> ".SH";
+            default -> ".SZ";
+        };
+        if (value.length() > 6 && !value.equals(code + suffix)) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "股票代码与交易所不匹配");
         }
-
-        QueryWrapper queryWrapper = QueryWrapper.create()
-                .eq(Watchlist::getSymbol, symbol)
-                .eq(Watchlist::getGroupName, groupName);
-        Watchlist existing = watchlistMapper.selectOneByQuery(queryWrapper);
-        if (existing != null) {
-            throw new BusinessException(ErrorCode.OPERATION_ERROR, "该自选股已存在");
-        }
-
-        // 从品种注册表补全股票名称
-        String symbolName = "";
-        QueryWrapper metaQw = QueryWrapper.create().where("symbol = ?", symbol).limit(1);
-        StockMetadata metadata = stockMetadataMapper.selectOneByQuery(metaQw);
-        if (metadata != null && metadata.getStockName() != null) {
-            symbolName = metadata.getStockName();
-        }
-
-        Watchlist watchlist = new Watchlist();
-        watchlist.setSymbol(symbol);
-        watchlist.setSymbolName(symbolName);
-        watchlist.setGroupName(groupName);
-        watchlist.setSortOrder(0);
-        watchlistMapper.insert(watchlist);
-        return watchlist;
+        return List.of(code, code + suffix);
     }
 
-    /**
-     * 移除自选股
-     *
-     * @param symbol   股票代码
-     * @param groupName 分组名称
-     * @return 是否移除成功
-     */
+    private static String group(String value) {
+        String name = value == null || value.isBlank() ? "默认" : value.strip();
+        if (name.codePointCount(0, name.length()) > 50) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "分组名称最多 50 个字符");
+        }
+        return name;
+    }
+
+    private static QueryWrapper membership(List<String> symbols, String name) {
+        return QueryWrapper.create().in(Watchlist::getSymbol, symbols)
+                .eq(Watchlist::getGroupName, name);
+    }
+
+    public Watchlist add(String symbol, String groupName) {
+        List<String> symbols = aliases(symbol);
+        String name = group(groupName);
+        Watchlist existing = watchlistMapper.selectOneByQuery(membership(symbols, name).limit(1));
+        if (existing != null) return existing;
+
+        StockMetadata metadata = stockMetadataMapper.selectOneByQuery(QueryWrapper.create()
+                .in(StockMetadata::getSymbol, symbols).eq("type", "STOCK").limit(1));
+        if (metadata == null) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "股票未登记，请核对代码或先同步股票基础信息");
+        }
+        Watchlist item = new Watchlist();
+        item.setSymbol(symbols.getFirst());
+        item.setSymbolName(metadata.getStockName());
+        item.setGroupName(name);
+        item.setSortOrder(0);
+        try {
+            watchlistMapper.insert(item);
+            return item;
+        } catch (DuplicateKeyException ex) {
+            // 两个客户端并发添加时以唯一索引为准，保留原排序和备注。
+            Watchlist winner = watchlistMapper.selectOneByQuery(membership(symbols, name).limit(1));
+            if (winner == null) throw ex;
+            return winner;
+        }
+    }
+
     public boolean remove(String symbol, String groupName) {
-        QueryWrapper queryWrapper = QueryWrapper.create()
-                .eq(Watchlist::getSymbol, symbol)
-                .eq(Watchlist::getGroupName, groupName);
-        return watchlistMapper.deleteByQuery(queryWrapper) > 0;
+        return watchlistMapper.deleteByQuery(membership(aliases(symbol), group(groupName))) > 0;
     }
 
     /**
@@ -159,7 +162,12 @@ public class WatchlistService {
      *
      * @param items 排序项列表，包含自选股ID和新的排序值
      */
+    @Transactional
     public void reorder(List<ReorderItem> items) {
+        if (items == null || items.stream().anyMatch(i -> i == null || i.id == null
+                || i.sortOrder == null || i.sortOrder < 0)) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "无效的排序项");
+        }
         for (ReorderItem item : items) {
             Watchlist watchlist = watchlistMapper.selectOneById(item.getId());
             if (watchlist != null) {

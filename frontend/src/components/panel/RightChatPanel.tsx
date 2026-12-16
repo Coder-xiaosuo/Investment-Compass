@@ -1,8 +1,9 @@
+import { useConversationHistory, latestAssistant } from '@/hooks/useConversationHistory'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { History, MessageSquarePlus, X, Pencil, SendHorizonal, SquareStop, Loader2 } from 'lucide-react'
 import { useChatApi } from '@/hooks/useChatApi'
 import { useConversationStream } from '@/hooks/useChatStream'
-import { conversationStreamStore, STREAM_RECONCILE_DELAY_MS } from '@/lib/conversationStreamStore'
+import { conversationStreamStore } from '@/lib/conversationStreamStore'
 import { Markdown } from '@/components/chat/Markdown'
 import { StreamOutcomeNotice, StreamStatusBar } from '@/components/chat/StreamStatusBar'
 import { useThrottledValue } from '@/hooks/useThrottledValue'
@@ -22,18 +23,14 @@ interface RightChatPanelProps {
  * 顶部栏：靠左「对话名称 + ✎ 编辑」，靠右「历史 ▾ / ＋新建 / ✕关闭」。
  */
 export function RightChatPanel({ onClose, pendingPrompt, onPromptConsumed }: RightChatPanelProps) {
-  const { createConversation, listConversations, renameConversation, getMessages } = useChatApi()
+  const { createConversation, listConversations, renameConversation } = useChatApi()
 
   const [convs, setConvs] = useState<Conversation[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [messages, setMessages] = useState<ChatMessage[]>([])
-  // 流式状态按会话隔离存放于组件外：切换面板会话不中止流，切回即可见累积输出
+  const { messages, setMessages, selectedIdRef, justCreated, reconcile, history } = useConversationHistory(selectedId)
+  const assistantSequence = useRef(0)
   const { text: streamText, subagentCards, isStreaming, outcome, isInterrupting } =
     useConversationStream(selectedId)
-  /** 当前选中会话 id 的实时镜像：流式结束后的异步回调据此判断是否仍停留在该会话 */
-  const selectedIdRef = useRef<string | null>(null)
-  /** 最近一次发送前的本地 assistant 条数：判断后端是否已落库本轮消息 */
-  const assistantCountRef = useRef(0)
   /** messages 的实时镜像：让 sendContent 依赖稳定，避免预设提示词 effect 反复触发 */
   const messagesRef = useRef<ChatMessage[]>(messages)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -66,37 +63,16 @@ export function RightChatPanel({ onClose, pendingPrompt, onPromptConsumed }: Rig
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 同步选中会话镜像（供流式结束后的异步回调判断回填目标）
-  useEffect(() => {
-    selectedIdRef.current = selectedId
-  }, [selectedId])
-
   // 同步消息镜像（sendContent 通过 ref 读取，保持依赖稳定）
   useEffect(() => {
     messagesRef.current = messages
   }, [messages])
 
-  // 切换会话时加载消息；不中止其它会话的流
-  useEffect(() => {
-    setMessages([])
-    if (!selectedId) return
-    let cancelled = false
-    getMessages(selectedId)
-      .then((list) => {
-        if (!cancelled) setMessages(list)
-      })
-      .catch(() => {
-        if (!cancelled) setMessages([])
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [selectedId]) // eslint-disable-line react-hooks/exhaustive-deps
-
   // 滚动到底部
+  const lastId = messages.at(-1)?.id
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages.length, streamText, subagentCards.length, isStreaming])
+  }, [lastId, streamText, subagentCards.length, isStreaming])
 
   const refreshConvs = useCallback(async () => {
     const list = await listConversations({ kind: 'panel' }).catch(() => [])
@@ -109,8 +85,9 @@ export function RightChatPanel({ onClose, pendingPrompt, onPromptConsumed }: Rig
     const conv = await createConversation(undefined, 'panel').catch(() => null)
     if (!conv) return
     setConvs((prev) => [conv, ...prev])
+    justCreated.current = conv.id
     setSelectedId(conv.id)
-  }, [createConversation])
+  }, [createConversation, justCreated, setMessages])
 
   const handleSelect = useCallback(
     (id: string) => {
@@ -128,25 +105,6 @@ export function RightChatPanel({ onClose, pendingPrompt, onPromptConsumed }: Rig
     await refreshConvs()
   }, [selectedId, titleDraft, renameConversation, refreshConvs])
 
-  /**
-   * 流收尾对账：延迟等待后端落库后刷新消息（同主控台策略）。
-   * 仅当后端确实落库了本轮助手消息时才清空流式状态，否则保留内容与提示；
-   * 若该会话已被新一轮接管（用户打断后自动重发）则跳过清空，避免清掉新流的展示状态。
-   */
-  const reconcile = useCallback(
-    async (convId: string, baselineAssistantCount: number) => {
-      await new Promise((resolve) => setTimeout(resolve, STREAM_RECONCILE_DELAY_MS))
-      const fresh = await getMessages(convId).catch(() => null)
-      if (!fresh) return
-      if (selectedIdRef.current === convId) setMessages(fresh)
-      const persisted = fresh.filter((m) => m.role === 'assistant').length > baselineAssistantCount
-      if (persisted && !conversationStreamStore.hasActiveStream(convId)) {
-        conversationStreamStore.clear(convId)
-      }
-    },
-    [getMessages],
-  )
-
   // 发送一条消息：乐观插入 → 流式 → 延迟对账 → 刷新会话标题。
   // 若该会话已有流在进行，走「软取消 + 自动重发」（旧流在安全检查点主动退出，
   // 避免打断执行到一半的工具调用），随后自动发出本条消息
@@ -154,31 +112,32 @@ export function RightChatPanel({ onClose, pendingPrompt, onPromptConsumed }: Rig
     async (content: string) => {
       if (!content || !selectedId) return
       const current = messagesRef.current
-      const baselineAssistantCount = current.filter((m) => m.role === 'assistant').length
-      assistantCountRef.current = baselineAssistantCount
+      const baseline = latestAssistant(current)
+      assistantSequence.current = baseline
       const temp: ChatMessage = {
         id: `tmp-${Date.now()}`,
         conversationId: selectedId,
         role: 'user',
         content,
-        sequence: current.length + 1,
+        sequence: 0,
         createdAt: new Date().toISOString(),
       }
       setMessages((prev) => [...prev, temp])
       // 被中断的旧轮内容以带「用户手动中断」标记的消息交接回来，须插在本条用户
       // 消息之前，否则「一问一答」的时间顺序会颠倒
-      await conversationStreamStore.interrupt(selectedId, content, {
+      const interrupted = await conversationStreamStore.interrupt(selectedId, content, {
         onRoundInterrupted: (message) =>
           setMessages((prev) => {
             const idx = prev.findIndex((m) => m.id === temp.id)
-            if (idx < 0) return [...prev, message]
+            if (idx < 0) return prev
             return [...prev.slice(0, idx), message, ...prev.slice(idx)]
           }),
       })
-      await reconcile(selectedId, baselineAssistantCount)
+      if (interrupted) return
+      await reconcile(selectedId, baseline)
       await refreshConvs()
     },
-    [selectedId, reconcile, refreshConvs],
+    [selectedId, reconcile, refreshConvs, setMessages],
   )
 
   const handleSend = useCallback(async () => {
@@ -197,8 +156,8 @@ export function RightChatPanel({ onClose, pendingPrompt, onPromptConsumed }: Rig
     const convId = selectedIdRef.current
     if (!convId) return
     conversationStreamStore.cancel(convId)
-    void reconcile(convId, assistantCountRef.current)
-  }, [reconcile])
+    void reconcile(convId, assistantSequence.current)
+  }, [reconcile, selectedIdRef])
 
   // 外部触发的预设提示词（卡片「AI 分析」）：待选中会话就绪后自动发送
   useEffect(() => {
@@ -315,6 +274,11 @@ export function RightChatPanel({ onClose, pendingPrompt, onPromptConsumed }: Rig
 
       {/* 消息区 */}
       <div className="flex-1 overflow-y-auto scrollbar-hide px-3 py-3">
+        {history.label && (
+          <button type="button" className="w-full py-2 text-xs text-[var(--color-accent)]" onClick={history.load}>
+            {history.label}
+          </button>
+        )}
         {messages.length === 0 && !streamText && subagentCards.length === 0 && !outcome ? (
           <div className="flex h-full flex-col items-center justify-center gap-1 text-center">
             <div className="rounded-full bg-[var(--color-bg-subtle)] p-2.5">

@@ -9,13 +9,13 @@
 # Investment Compass — 项目环境
 
 ## 项目定位
-A 股投研助手：估值 + 技术分析两阶段决策服务。
+A 股投研助手。围绕自选股、财务与行情、资讯与研报开展研究，保留估值后人工确认的两阶段分析。
 
 ## 子 Agent 清单（经 task 工具委派）
 
 - **value_assessment** — A 股估值评估。输入：股票代码或名称。输出：score(0-100) / final_level(good/fair/average/poor) / summary / recommend / reason。
 - **technical_analysis** — A 股技术分析。输入：JSON 字符串 `{"stock_identifier": "...", "va_summary": {...}}`。输出：direction(buy/sell/neutral) / confidence / patterns / support / resistance。
-- **watchlist_manage** — 自选股管理。输入：add / remove / list + 股票代码或名称。输出：操作结果。
+- **watchlist_manage** — 自选股管理。输入：add / remove / list + 股票代码或准确名称，可指定分组。省略分组仅操作默认组。所有变更通过 Java 自选股 API 执行。输出：操作结果。
 - **advisory** — 资讯问答（Agentic RAG）。输入：用户原始问题。输出：answer(含 [1][2] 引用编号) / citations / confidence。不处理行情/K线/买卖判断。
 
 ## 投资分析编排（两阶段）
@@ -26,7 +26,7 @@ A 股投研助手：估值 + 技术分析两阶段决策服务。
    - reject → 收尾回复（说明估值结论，不做技术面）
    - respond → 按用户回复内容调整处理
 3. **技术分析**：委派 technical_analysis，JSON 传入 `{"stock_identifier": "...", "va_summary": {...}}`，va_summary 直接复用估值阶段返回字段。
-4. **汇总输出**：最终建议由技术方向决定（buy→买入 / sell→卖出 / neutral→观望），估值作为背景，两者矛盾时提示风险。
+4. **汇总输出**：分别说明估值与技术信号的依据、分歧和待核实事项。历史方向标签仅用于研究和复盘。
 
 ## 分支处理
 - 纯技术分析：用户只要求技术面 → 直接委派 technical_analysis（va_summary 可省略）。
@@ -41,5 +41,7 @@ A 股投研助手：估值 + 技术分析两阶段决策服务。
 - `data/workspace/` — 大结果卸载 / 对话历史归档（只读）。
 
 ## 数据规范
+- 财报按北京时间的公告、来源更新、实际采集时间分别保存。历史查询以当日 15 时为界，日期精度的披露从次日可见。严格查询还要求本地已采集。禁止按报告期推断披露日，禁止用当前快照补历史空值。
+- 估值只采信已核实口径的交易日数据。金额以元、成交量以股、百分比以百分点表示。缺失项明确说明，保留真实零值。
 - decision_cards 表：决策事实层；trace_id 唯一幂等键，落库为 upsert（同 trace_id 重复执行收敛到同一行）。
 - message 表：(conversation_id, sequence) 唯一，消息事实源。

@@ -1,8 +1,8 @@
 # Investment-Compass
 
-基于 **多 Agent 协作** 的 A 股投研助手：通过「估值评估 → 用户决策（HITL）→ 技术分析」两阶段编排，结合资讯 RAG、六维风格画像与经验自进化闭环，输出**带来源引用**的买卖/观望建议。单股投研从传统人工的约 9.5 小时压缩至 18 分钟（**效率提升约 31 倍**）。
+当前开发范围为 A 股单股投研。分析页支持对话与来源阅读，数据页聚焦自选股、财务报告、估值和行情。旧版演示看板及其数据接口已删除。公告版本回放和逐条证据核验仍在规划中。
 
-> 数据范围：仅支持 A 股市场。
+先阅读 [重启后的模块边界与验证说明](docs/restart-architecture.md) 和 [金融 AI 调研](docs/金融AI现状与投研重启调研-2026-12.md)。下文保留历史参赛材料和界面预览，涉及旧看板和演示效果的描述以历史版本为准。
 
 ![License](https://img.shields.io/badge/License-MIT-green) ![Python](https://img.shields.io/badge/Python-3.11-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-blue) ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.5-green) ![React](https://img.shields.io/badge/React-19-61dafb)
 
@@ -80,7 +80,7 @@ docs/images/            # 截图与架构图统一存放目录（由维护者添
 
 - 多数据源：akshare / 东方财富 / Tushare 可配置切换
 - 行情看板 / K 线 / 自选股 / 财务数据，WebSocket 实时行情推送
-- 消息通知：飞书 Webhook / PushPlus
+- Python 通过 AkShare 采集金融数据，Java 统一管理自选股分组、增删和排序
 
 ## 架构总览
 
@@ -90,11 +90,11 @@ docs/images/            # 截图与架构图统一存放目录（由维护者添
 |---|---|---|
 | ① 前端交互层 | React + Vite + 系统设置中心 + 右侧来源 Tab | 双模式工作台、API Key 加密配置、资讯原文内嵌 |
 | ② API 网关层 | FastAPI + CORS + Settings CRUD API | 鉴权、配置热更新、会话管理、连通性校验 |
-| ③ 编排引擎层 | LangGraph StateGraph + MySQL Checkpointer | 两阶段编排：估值 → HITL → 技术，中断现场持久化可恢复 |
+| ③ 编排引擎层 | LangGraph StateGraph + Redis Checkpointer | 两阶段编排：估值 → HITL → 技术，中断现场持久化可恢复 |
 | ④ 子 Agent 层 | 估值 / 技术 / 资讯 RAG / 自选股画像 | Pydantic Schema 强约束输出，带反思重试 |
 | ⑤ 数据中台层 | Tushare / AkShare + 双源熔断 + 限流缓存 | 行情、财务、公告、资讯统一拉取、去重、归并 |
 | ⑥ 持久化层 | MySQL（决策+会话）/ Redis（缓存）/ Chroma（经验向量） | 事实层、偏好层、经验层三级持久化 |
-| ⑦ 通知同步层 | 飞书群 Webhook 推送 + 配置同步 | 决策卡主动触达，工作台一次配置双端生效 |
+| ⑦ 研究数据访问 | ResearchData | 为财报、估值、行业与 K 线绑定同一证券和查询日期 |
 
 > 架构图（待补充）：建议放置 7 层架构图与核心数据流图。图片存放至 `docs/images/` 后替换下方引用，例如：
 >
@@ -108,7 +108,7 @@ docs/images/            # 截图与架构图统一存放目录（由维护者添
   → 返回估值建议 + 引用卡片，HITL 征求用户确认
   → 用户批准 → 技术分析 Agent（规则引擎打分 + LLM 解读）
   → 合并输出决策卡（方向 / 目标价 / 止损止盈位 / 支撑理由）
-  → 持久化 + 飞书 Webhook 推送 + 前端渲染
+  → 持久化 + 前端渲染
 ```
 
 ## 核心设计
@@ -129,49 +129,35 @@ docs/images/            # 截图与架构图统一存放目录（由维护者添
 
 ### 人在回路（HITL）决策护栏
 
-主 Agent 挂载 `confirm_proceed_analysis` 中断工具，被调用时由 HITL 中间件暂停 LangGraph 执行、征求用户决策；中断现场经 MySQL Checkpointer 持久化，进程重启 / 跨会话均可恢复；MySQL 不可用时自动降级为无中断流程，保证主链路可用。
+主 Agent 挂载 `confirm_proceed_analysis` 中断工具，被调用时由 HITL 中间件暂停 LangGraph 执行、征求用户决策；中断现场由 Redis Stack 保存，依赖 RediSearch 和 RedisJSON。检查点初始化失败时现有代码会降级为无中断流程。
 
 ## 快速开始
 
-### 环境要求
+已有数据库升级时请先阅读[历史数据兼容规则](docs/restart-architecture.md#历史数据兼容规则)。旧版动态市盈率和未标明口径的历史估值不参与新评分。首次添加自选股需要在股票基础信息表中有对应记录。
 
-- Python 3.11+、Node 18+、JDK 21、Maven 3.9+
-- MySQL 8+、Redis
+### 本地运行
 
-### 1. 初始化数据库
-
-```bash
-# 创建数据库 investment_compass 并执行 sql/ 下迁移脚本
-python scripts/init_db.py
-```
-
-### 2. 启动决策引擎（Python Service）
+推荐 Python 3.12、Node 22.12+、JDK 21、Maven 3.9+、MySQL 8.4 和 Redis Stack。从项目根目录执行。新环境使用 Docker Compose。如果本机已有项目容器，请先核对端口和数据卷，备份已有库后直接执行增量初始化。
 
 ```bash
-cd python-service
-pip install -r requirements.txt
-cp .env.example .env        # 按需修改数据库连接等
-python main.py              # http://localhost:8002，健康检查 GET /health
+# 新环境启动 MySQL 和 Redis Stack
+docker compose up -d --wait
+
+# 安装依赖并保留已有配置
+python3.12 -m venv python-service/.venv
+python-service/.venv/bin/python -m pip install -r python-service/requirements.txt
+test -f python-service/.env || cp python-service/.env.example python-service/.env
+(cd frontend && npm ci)
+(cd java-backend && mvn package)
+
+# MySQL 必须已存在 investment_compass 库
+python-service/.venv/bin/python scripts/init_db.py
+python-service/.venv/bin/python scripts/dev_stack.py
 ```
 
-### 3. 启动数据服务（Java Backend）
+打开 [工作台](http://127.0.0.1:5173)。在「系统设置」中配置模型密钥，或在启动前写入本地 `python-service/.env`。使用另一终端执行 `python-service/.venv/bin/python python-service/scripts/check_runtime.py` 检查依赖。追加 `--model` 会发送一次真实对话并核对消息与检查点，可能产生模型费用。
 
-```bash
-cd java-backend
-mvn spring-boot:run         # http://localhost:8879/api
-```
-
-### 4. 启动前端工作台
-
-```bash
-cd frontend
-npm install
-npm run dev                 # http://localhost:5173
-```
-
-### 5. 首次配置
-
-打开工作台 → **系统设置**，填入 DeepSeek API Key（可选飞书 Webhook），保存即自动加密落盘。
+[重启验收与数据维护](docs/p0-acceptance.md)说明旧库迁移、按标的回填、财报版本与时点查询。开发脚本仅监听本机，日志在 `.local/`，按 Ctrl-C 停止本轮应用服务。
 
 ## 使用说明
 
@@ -188,18 +174,21 @@ npm run dev                 # http://localhost:5173
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `DEEPSEEK_API_KEY` | 空 | 兼容 fallback；优先使用前端「系统设置」配置的加密 Key |
-| `DATABASE_URL` | `mysql+pymysql://root@localhost:3306/investment_compass` | MySQL 连接串 |
+| `JAVA_API_BASE_URL` | `http://127.0.0.1:8879/api` | Python 调用 Java 自选股服务的地址 |
+| `FINANCIAL_PROVIDER` | `akshare` | 财报、估值和日线的采集来源，可选 `tushare` |
+| `TUSHARE_TOKEN` | 空 | 使用 Tushare Pro 时提供，也可在系统设置配置 |
+| `DATABASE_URL` | `mysql+pymysql://root@127.0.0.1:3307/investment_compass` | MySQL 连接串 |
 | `CONFIG_ENCRYPTION_KEY` | 空 | Fernet 密钥；缺省时自动生成于 `config/.config.key` |
 | `DAILY_LOSS_LIMIT` | `5.0` | 日亏损上限（风控参数） |
 | `MONTHLY_DRAWDOWN_LIMIT` | `10.0` | 月回撤上限（风控参数） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `HOST` / `PORT` | `0.0.0.0` / `8002` | FastAPI 监听地址 |
 
-系统设置项（加密存储于 `config/settings.json`）：LLM provider / base_url / api_key、飞书 webhook / secret / app_id、Tushare token、PushPlus token、决策参数（confidence 阈值、retry 策略等）。
+系统设置项（加密存储于 `config/settings.json`）：LLM provider / base_url / api_key、Tushare token、决策参数（confidence 阈值、retry 策略等）。
 
 ## 数据模型
 
-核心表（详见 [`sql/`](sql) 迁移脚本，V002~V013 共 12 个）：
+空库使用 [18 张表的基线](sql/schema.sql)，旧库按 [V019](sql/V019__financial_versions.sql) 增加财报版本表。
 
 | 表 | 职责 |
 |---|---|
@@ -208,8 +197,9 @@ npm run dev                 # http://localhost:5173
 | `agent_threads` | Agent 会话线程 |
 | `watchlist` | 自选股 |
 | `style_profiles` | 用户六维风格画像 |
-| `financial_data` | 财务数据 |
-| `news_*` | 资讯数据 |
+| `stock_financial` / `stock_financial_version` | 当前财务快照与独立历史版本 |
+| `stock_valuation_daily` / `market_data` | 按交易日记录估值和行情 |
+| `stock_news` / `research_reports` | 资讯和研报 |
 | `sync_task` / `data_quality_issue` | 数据同步任务与质量稽核 |
 
 ## 项目结构
@@ -242,16 +232,16 @@ Investment-Compass/
 
 ```bash
 # Python 服务测试
-cd python-service && pytest
+(cd python-service && .venv/bin/python -m unittest discover -s tests -p 'test_*boundaries.py')
 
 # 历史回测验证（回测产物见 python-service/out/）
-cd python-service && python scripts/backtest.py
+(cd python-service && .venv/bin/python tests/test_backtest.py)
 
 # Java 后端编译
-cd java-backend && mvn compile
+(cd java-backend && mvn test)
 
 # 前端 lint / 构建
-cd frontend && npm run lint && npm run build
+(cd frontend && npm run lint && npm run build)
 ```
 
 API 文档见 [`docs/api-document.md`](docs/api-document.md) 与 [`docs/api-full-reference.md`](docs/api-full-reference.md)。

@@ -60,3 +60,8 @@ PA_Agent/
 简历项目模块_InvestmentCompass.md
 
 /clockit_backup_*.csv
+# Local Python environments
+.venv/
+
+# Local database snapshots, service logs and process ids
+/.local/

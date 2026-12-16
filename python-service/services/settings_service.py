@@ -1,12 +1,6 @@
-import os, time, json
 from shared.config import runtime_settings
-from shared.crypto_utils import mask_api_key, encrypt_str, decrypt_str
-
-SENSITIVE_FIELDS = [
-    ("provider", "api_key"), ("feishu", "webhook_url"), ("feishu", "secret"),
-    ("feishu", "app_secret"), ("pushplus", "token"), ("tushare", "token"),
-    ("qwen", "api_key"),
-]
+from shared.runtime_settings import SENSITIVE_FIELDS
+from shared.crypto_utils import decrypt_str
 
 def _section_keys(section): return {k for (s,k) in SENSITIVE_FIELDS if s==section}
 
@@ -59,7 +53,7 @@ def get_view() -> dict:
     """返回 GET /api/settings 视图。敏感字段：xxx_masked + xxx_set；非敏感字段直接原值返回。"""
     snap = runtime_settings.snapshot_dict()
     out = {}
-    for sec in ["provider","general","feishu","tushare","pushplus","scheduler"]:
+    for sec in ["provider","general","tushare","scheduler"]:
         src = snap.get(sec, {})
         dst = {}
         sens_keys = _section_keys(sec)
@@ -89,7 +83,7 @@ def update(body: dict) -> tuple:
     约定：敏感字段 - 传明文 → 存密文；传 "" → 清空；传 null / 不传 → 保持原值。
     返回 (new_version, new_snapshot_view_dict)。"""
     patch = {}
-    for sec in ["provider","general","feishu","tushare","pushplus","scheduler"]:
+    for sec in ["provider","general","tushare","scheduler"]:
         if sec in body and isinstance(body[sec], dict):
             sec_patch = {}
             for k, v in body[sec].items():
@@ -107,7 +101,7 @@ def test_provider(body: dict) -> dict:
     api_key 优先级：body 明文 > get_plaintext_api_key()。
     不写盘，只调用 Deepseek /chat/completions 接口（model 要支持 reasoning，推荐 `deepseek-chat`，不传也可）。
     返回 {ok, latency_ms, provider, model, message?}。任何异常都不抛，都包在 ok=false 里。"""
-    import httpx, time, json as _json
+    import httpx, time
     model = body.get("model") or runtime_settings.snapshot_dict()["provider"].get("model", "deepseek-chat")
     base_url = body.get("base_url") or runtime_settings.snapshot_dict()["provider"].get("base_url", "https://api.deepseek.com")
     key_plain = body.get("api_key") if (body.get("api_key") is not None and body.get("api_key") != "") else runtime_settings.get_plaintext_api_key()
@@ -131,67 +125,11 @@ def test_provider(body: dict) -> dict:
         lat = int((time.perf_counter()-t0)*1000)
         return {"ok": False, "latency_ms": lat, "provider": "deepseek", "model": model, "message": f"Exception: {type(e).__name__}: {str(e)[:200]}"}
 
-def test_notification(body: dict) -> dict:
-    """POST /api/settings/test-notification：body {type: "feishu"|"pushplus", params:{...}}
-    type=feishu: params {webhook_url, secret?} → 发送文本「FinAgentOS 连通性测试 (epoch_ms)」
-    type=pushplus: params {token} → 发送文本「FinAgentOS 连通性测试」
-    返回 {ok, latency_ms, type, message?}。不写盘。"""
-    import httpx, time, hashlib, hmac, base64, json as _json, os, datetime
-    t0 = time.perf_counter()
-    typ = body.get("type", "feishu")
-    try:
-        if typ == "feishu":
-            params = body.get("params", {}) or {}
-            wh = params.get("webhook_url")
-            if not wh:
-                plain_wh = runtime_settings.get_plaintext("feishu.webhook_url") or ""
-                if not plain_wh and runtime_settings.snapshot_dict().get("feishu",{}).get("enabled", False):
-                    pass
-                wh = plain_wh
-            if not wh:
-                return {"ok": False, "latency_ms": int((time.perf_counter()-t0)*1000), "type":"feishu", "message": "webhook_url 未提供且未保存"}
-            ts = str(int(time.time()))
-            secret = params.get("secret") or runtime_settings.get_plaintext("feishu.secret")
-            sign = ""
-            if secret:
-                string_to_sign = f"{ts}\n{secret}"
-                hmac_code = hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
-                sign = base64.b64encode(hmac_code).decode("utf-8")
-            text = f"FinAgentOS 连通性测试 {int(time.time()*1000)}"
-            payload = {"msg_type":"text","content":{"text":text}}
-            sep = "&" if "?" in wh else "?"
-            url = wh if not (secret and sign) else f"{wh}{sep}timestamp={ts}&sign={sign}"
-            with httpx.Client(timeout=15) as c:
-                r = c.post(url, json=payload, headers={"Content-Type":"application/json"})
-            lat = int((time.perf_counter()-t0)*1000)
-            try: d = r.json()
-            except Exception: d = {"raw": r.text[:200]}
-            ok = r.status_code==200 and (d.get("StatusCode")==0 or d.get("code")==0 or d.get("StatusCode") is None and str(d.get("msg","")).lower() in ("success","ok",""))
-            return {"ok": bool(ok), "latency_ms": lat, "type":"feishu", "message": f"HTTP {r.status_code} | {_json.dumps(d, ensure_ascii=False)[:120]}"}
-        elif typ == "pushplus":
-            params = body.get("params", {}) or {}
-            token = params.get("token") or runtime_settings.get_plaintext("pushplus.token")
-            if not token:
-                return {"ok": False, "latency_ms": int((time.perf_counter()-t0)*1000), "type":"pushplus", "message": "pushplus token 未提供且未保存"}
-            url = "https://www.pushplus.plus/send"
-            payload = {"token": token, "title": "FinAgentOS 连通性测试", "content": f"这是一条测试消息 {int(time.time()*1000)}", "template": "txt"}
-            with httpx.Client(timeout=15) as c:
-                r = c.post(url, json=payload)
-            lat = int((time.perf_counter()-t0)*1000)
-            try: d = r.json()
-            except Exception: d = {"raw": r.text[:200]}
-            return {"ok": r.status_code==200 and (d.get("code")==200), "latency_ms": lat, "type":"pushplus", "message": f"HTTP {r.status_code} | {_json.dumps(d, ensure_ascii=False)[:120]}"}
-        else:
-            return {"ok": False, "latency_ms": 0, "type": typ, "message": f"unknown type: {typ}"}
-    except Exception as e:
-        lat = int((time.perf_counter()-t0)*1000)
-        return {"ok": False, "latency_ms": lat, "type": typ, "message": f"Exception: {type(e).__name__}: {str(e)[:200]}"}
-
 def validate_llm(body: dict) -> dict:
     """CP-4.5/6: validate_llm = test_provider 的增强别名。
     返回 {ok, latency_ms, provider, model, usage:{total_tokens,prompt_tokens,completion_tokens}, message, raw}。
     usage.* 若接口没返回则为 None；任何异常不抛，都包在 ok=false 里。"""
-    import httpx, time, json as _json
+    import httpx, time
     model = body.get("model") or runtime_settings.snapshot_dict()["provider"].get("model", "deepseek-chat")
     base_url = body.get("base_url") or runtime_settings.snapshot_dict()["provider"].get("base_url", "https://api.deepseek.com")
     key_plain = body.get("api_key") if (body.get("api_key") is not None and body.get("api_key") != "") else runtime_settings.get_plaintext_api_key()
@@ -235,7 +173,7 @@ def get_full_internal(auth_ok: bool) -> dict:
         raise PermissionError("internal endpoint")
     snap = runtime_settings.snapshot_dict()
     out = {}
-    for sec in ["provider","general","feishu","tushare","pushplus","scheduler"]:
+    for sec in ["provider","general","tushare","scheduler"]:
         src = snap.get(sec, {})
         dst = {}
         sens_keys = _section_keys(sec)

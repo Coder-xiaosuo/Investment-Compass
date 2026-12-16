@@ -22,12 +22,10 @@ from langchain.tools import tool
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
 from agents.advisory_agent import build_advisory_agent
-from agents.ai_reader_agent import build_ai_reader_subagent
 from agents.technical_analysis_agent import build_technical_analysis_agent
-from agents.value_assessment_agent import VALUE_ASSESSMENT_SUBAGENT
-from agents.watchlist import WATCHLIST_SUBAGENT
-from shared.config import deepseek_model_kwargs, settings
-from shared.deepseek_llm import DeepSeekChatOpenAI
+from agents.value_assessment_agent import build_value_assessment_agent
+from agents.watchlist import build_watchlist_agent
+from shared.config import get_llm, settings
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +56,7 @@ async def get_checkpointer():
         # 多 worker 并发启动安全
         await saver.asetup()
         _checkpointer = saver
-        logger.info("Redis checkpointer 初始化成功: %s", settings.REDIS_URL)
+        logger.info("Redis checkpointer 初始化成功")
     except Exception as e:
         logger.warning(
             "Redis checkpointer 初始化失败（HITL 不可用）: %s", e, exc_info=True
@@ -109,7 +107,9 @@ SYSTEM_PROMPT = """你是投资罗盘（Investment Compass）的主控智能体�
 - 输出简洁、结构化；始终以中文回答。
 
 ## 输出要求
-- 投资分析结果必须给出明确的综合判断：强烈买入 / 轻仓试水 / 等买点 / 不关注 / 减仓警惕 / 清仓
+- 按研究问题说明事实、推断、反证和暂时无法核实的部分。标明已知的数据来源、报告期与披露时间，缺少的信息不得猜测。
+- 区分单季与累计、归母与扣非、实际值与预测值。不同理解足以改变结论时先澄清。
+- 分析信号只作为研究依据，不直接发出仓位或交易指令。
 - 引用执行者返回的估值分数与技术面信号作为依据
 - 估值与技术面矛盾时，明确提示用户注意风险
 
@@ -162,17 +162,12 @@ async def build_main_agent():
         _agent = None
         return None
 
-    model = DeepSeekChatOpenAI(
-        model=settings.DEEPSEEK_MODEL,
-        api_key=api_key,
-        base_url="https://api.deepseek.com/v1",
-        extra_body=deepseek_model_kwargs(),
-    )
+    model = get_llm()
 
     # 构建 CompiledSubAgent（两阶段编排：value_assessment → technical_analysis）
     technical_agent = build_technical_analysis_agent()
     advisory_agent = build_advisory_agent()
-    subagents = [VALUE_ASSESSMENT_SUBAGENT, technical_agent, WATCHLIST_SUBAGENT, advisory_agent]
+    subagents = [build_value_assessment_agent(), technical_agent, build_watchlist_agent(), advisory_agent]
     # HITL checkpointer（单例；Redis 不可用时为 None，HITL 降级为无中断流程）
     checkpointer = await get_checkpointer()
 
@@ -200,9 +195,6 @@ async def build_main_agent():
         FilesystemPermission(operations=["write"], paths=["/memories/**"], mode="allow"),
         FilesystemPermission(operations=["write"], paths=["/**"], mode="deny"),
     ]
-
-    # ai_reader（看板卡片解读）：复用同一 memory_backend 挂 MemoryMiddleware → 记忆统一
-    subagents.append(build_ai_reader_subagent(memory_backend))
 
     _agent = create_deep_agent(
         model=model,
@@ -354,13 +346,11 @@ async def astream_agent_events(
         should_stop: 软取消检查函数（协作式取消）。每个事件边界调用一次，
             返回 True 时本轮主动退出：内部事件流被显式关闭，避免图继续后台推进。
 
-    主 Agent 未就绪（缺少 API Key）时仅产出 done 事件。
+    未配置模型时向调用方报告错误。
     """
     agent = await build_main_agent()
     if agent is None:
-        logger.warning("astream_agent_events: 主 Agent 未就绪（缺少 API Key）")
-        yield {"type": "done", "interrupted": False}
-        return
+        raise RuntimeError("MODEL_UNCONFIGURED")
 
     # thread_id 必传才有 resume 语义；未传时生成一个并在本调用内复用
     if not thread_id:
@@ -632,8 +622,6 @@ async def astream_agent_events(
                             "task_id": task_id,
                         }
                 continue
-    except Exception as e:
-        logger.error("Main agent event stream failed: %s", e, exc_info=True)
     finally:
         if soft_cancelled:
             # 停止消费后显式关闭内部事件流，触发 langgraph 侧的取消，

@@ -15,10 +15,9 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import desc, or_, text
 
-from shared.config import _engine
+from shared.database import new_session
 from shared.models import ResearchReport as DBResearchReport
 from shared.models import StockNews as DBStockNews
-from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +39,6 @@ def _get_news_source():
 def _strip_symbol_suffix(symbol: str) -> str:
     digits = re.sub(r"\D", "", symbol or "")
     return digits[-6:] if len(digits) >= 6 else digits
-
-
-def _session() -> Session:
-    return Session(_engine)
 
 
 # ====================================================================
@@ -70,7 +65,7 @@ def list_news(
     min_time = datetime.now(tz=_CN_TZ) - timedelta(days=days)
 
     # Step 1: DB 查询
-    with _session() as s:
+    with new_session() as s:
         q = s.query(DBStockNews).filter(DBStockNews.publish_time >= min_time.replace(tzinfo=None))
         if code:
             q = q.filter(or_(DBStockNews.symbol == code, DBStockNews.symbol == None))  # noqa: E711
@@ -153,7 +148,7 @@ def list_research_reports(
         datetime.min.time(),
     )
 
-    with _session() as s:
+    with new_session() as s:
         q = s.query(DBResearchReport).filter(DBResearchReport.publish_date >= min_date)
         if code:
             q = q.filter(DBResearchReport.symbol == code)
@@ -366,7 +361,7 @@ def _bulk_upsert_news(rows: list[dict[str, Any]]) -> int:
         VALUES ({placeholders})
         ON DUPLICATE KEY UPDATE {update_sql}
     """)
-    s = _session()
+    s = new_session()
     written = 0
     try:
         for r in rows:
@@ -406,7 +401,7 @@ def _bulk_upsert_reports(rows: list[dict[str, Any]]) -> int:
         VALUES ({placeholders})
         ON DUPLICATE KEY UPDATE {update_sql}
     """)
-    s = _session()
+    s = new_session()
     written = 0
     try:
         for r in rows:

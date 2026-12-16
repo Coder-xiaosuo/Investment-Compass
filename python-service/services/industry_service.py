@@ -8,25 +8,9 @@ from typing import Any
 
 from sqlalchemy import text
 
-from shared.config import settings
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
+from shared.database import new_session
 
 logger = logging.getLogger(__name__)
-
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
-
-
-def _session() -> Session:
-    return Session(_engine)
-
 
 def _strip_suffix(symbol: str) -> str:
     digits = re.sub(r"\D", "", symbol)
@@ -87,7 +71,7 @@ def _l2_for_industry(industry_l1: str) -> str:
     return "其他"
 
 
-def get_industry(symbol: str, auto_sync: bool = True) -> dict[str, Any]:
+def get_industry(symbol: str, auto_sync: bool = True, *, as_of=None) -> dict[str, Any]:
     """Return a stock's industry classification from the DB.
 
     当 DB 无数据且 auto_sync=True 时，按需调用 sync_industry 拉取实时数据并
@@ -99,21 +83,21 @@ def get_industry(symbol: str, auto_sync: bool = True) -> dict[str, Any]:
     if not code:
         return {}
 
-    session = _session()
+    session = new_session()
     try:
         row = session.execute(
             text("""
                 SELECT symbol, stock_name, industry_l1, industry_l2, industry_l3, effective_date
                 FROM stock_industry
-                WHERE symbol = :sym
+                WHERE symbol = :sym AND (:cutoff IS NULL OR effective_date <= :cutoff)
                 ORDER BY effective_date DESC
                 LIMIT 1
             """),
-            {"sym": code},
+            {"sym": code, "cutoff": as_of},
         ).fetchone()
 
         if row is None:
-            if auto_sync:
+            if auto_sync and as_of is None:
                 logger.info("DB 中无 %s 的行业数据，按需同步", code)
                 if sync_industry(code):
                     return get_industry(code, auto_sync=False)
@@ -208,7 +192,7 @@ def sync_industry(symbol: str) -> bool:
     industry_l2 = _l2_for_industry(industry_l1)
 
     # ── Insert into DB ─────────────────────────────────────────────────────
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("""
@@ -324,7 +308,7 @@ def sync_hot_industries(top_n: int = 30, source: str = "auto") -> dict[str, Any]
         return {"error": "无可用数据源", "initialized_boards": 0, "total_symbols": 0, "errors": []}
 
     today = date.today()
-    session = _session()
+    session = new_session()
     total_symbols = 0
     initialized_boards = 0
     errors: list[str] = []
@@ -395,7 +379,7 @@ def sync_hot_industries(top_n: int = 30, source: str = "auto") -> dict[str, Any]
 
 def get_all_industries() -> list[str]:
     """Return all unique industry_l1 names from stock_industry table."""
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(
             text("SELECT DISTINCT industry_l1 FROM stock_industry ORDER BY industry_l1"),

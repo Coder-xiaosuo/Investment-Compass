@@ -1,5 +1,5 @@
 import { useCallback } from 'react'
-import axios from 'axios'
+import { createApi } from '@/lib/http'
 import type { KlineBar, StockDetail, StockQuote } from '@/types/kline'
 
 /** Java 后端返回的 K 线条目（snake_case，与 @JsonNaming(SnakeCaseStrategy) 对齐） */
@@ -10,8 +10,9 @@ interface JavaKlineBar {
   high: number
   low: number
   close: number
-  volume: number
-  amount: number
+  volume: number | null
+  amount: number | null
+  closed: number | null
   pct_chg: number | null
 }
 
@@ -42,18 +43,15 @@ function mapJavaToKlineBar(
     low: bar.low,
     close: bar.close,
     volume: bar.volume,
-    amount: bar.amount ?? 0,
+    amount: bar.amount ?? null,
     pct_chg: bar.pct_chg ?? null,
-    closed: 1,
+    closed: bar.closed ?? null,
     volume_ratio: null,
     turnover_rate: null,
   }
 }
 
-const api = axios.create({
-  baseURL: '/api',
-  timeout: 15000,
-})
+const api = createApi(15000)
 
 export function useKlineApi() {
   /** 函数引用稳定（useCallback），避免消费方 effect 死循环 */
@@ -71,11 +69,6 @@ export function useKlineApi() {
     [],
   )
 
-  /** 触发单只股票后台同步（查不到 K 线时调用）。 */
-  const triggerSync = useCallback(async (symbol: string): Promise<void> => {
-    await api.post('/fetch/sync', { symbol })
-  }, [])
-
   /** 实时行情快照（spec R2.1 左栏价格面板数据源之一） */
   const fetchQuote = useCallback(async (symbol: string): Promise<StockQuote | null> => {
     const res = await api.get<{ code: number; message: string; data: StockQuote[] | null }>('/stock/quote', {
@@ -92,5 +85,5 @@ export function useKlineApi() {
     return res.data.data
   }, [])
 
-  return { fetchKlineHistory, triggerSync, fetchQuote, fetchDetail }
+  return { fetchKlineHistory, fetchQuote, fetchDetail }
 }

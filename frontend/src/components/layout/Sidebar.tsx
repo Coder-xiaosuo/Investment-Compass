@@ -75,7 +75,7 @@ export function Sidebar({
             className="mx-auto"
             title="展开侧栏"
           >
-            <img src="/logo.jpg" alt="TuanTuan" className="h-8 w-8 rounded-lg object-cover" />
+            <img src="/logo.jpg" alt="Investment Compass" className="h-8 w-8 rounded-lg object-cover" />
           </button>
         )}
       </div>
@@ -83,8 +83,8 @@ export function Sidebar({
       {/* Logo 区域 */}
       {expanded && (
         <div className="flex h-16 shrink-0 items-center gap-3 px-4">
-          <img src="/logo.jpg" alt="TuanTuan" className="h-12 w-12 rounded-lg object-cover" />
-          <span className="text-3xl font-bold text-sky-500">TuanTuan</span>
+          <img src="/logo.jpg" alt="Investment Compass" className="h-12 w-12 rounded-lg object-cover" />
+          <span className="text-lg font-bold text-sky-500">Investment Compass</span>
         </div>
       )}
 
@@ -112,7 +112,7 @@ export function Sidebar({
                   : 'text-[var(--color-text-primary)]',
               )}
             >
-              操盘
+              数据
             </button>
           </div>
         </div>
@@ -138,7 +138,7 @@ export function Sidebar({
                 ? 'bg-[var(--color-bg-sidebar-active)]'
                 : 'text-[var(--color-text-tertiary)] hover:bg-[var(--color-bg-sidebar-hover)]',
             )}
-            title="操盘模式"
+            title="数据模式"
           >
             📈
           </button>

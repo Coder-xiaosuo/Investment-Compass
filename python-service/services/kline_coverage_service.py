@@ -26,22 +26,14 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from services import trading_calendar_service as tcs
 from shared.config import settings
+from shared.database import new_session
 
 logger = logging.getLogger(__name__)
-
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
 
 STATUS_COMPLETE = "COMPLETE"
 STATUS_PARTIAL = "PARTIAL"
@@ -55,10 +47,6 @@ RETRYABLE_STATUSES = (STATUS_PARTIAL, STATUS_FAILED)
 
 # 退避上限
 _MAX_BACKOFF = timedelta(hours=6)
-
-
-def _session() -> Session:
-    return Session(_engine)
 
 
 def _threshold() -> float:
@@ -184,7 +172,7 @@ def reconcile_symbol(
     if expected_from < cal_min:
         expected_from = cal_min
 
-    session = _session()
+    session = new_session()
     try:
         list_date, delist_date = _load_symbol_meta(session, symbol)
         actual_all = _load_actual_dates(session, symbol, timeframe)
@@ -283,7 +271,7 @@ def _build_row(
 def _upsert(row: dict[str, Any], *, error: Optional[str] = None) -> None:
     """写入台账（单行原子 UPDATE，天然避免"部分缺口"的不一致）。"""
     retryable = row["status"] in RETRYABLE_STATUSES
-    session = _session()
+    session = new_session()
     try:
         session.execute(
             text("""
@@ -377,7 +365,7 @@ def reconcile_symbols(
 
 def reconcile_all_active(*, timeframe: str = "1d") -> dict[str, Any]:
     """对账 stock_metadata 中全部启用标的（全市场审计入口）。"""
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(
             text("SELECT symbol FROM stock_metadata WHERE is_active = 1 ORDER BY symbol")
@@ -392,7 +380,7 @@ def reconcile_all_active(*, timeframe: str = "1d") -> dict[str, Any]:
 
 def get_coverage(symbol: str, timeframe: str = "1d") -> Optional[dict[str, Any]]:
     """读取单个标的台账。"""
-    session = _session()
+    session = new_session()
     try:
         row = session.execute(
             text("SELECT * FROM kline_coverage WHERE symbol=:s AND timeframe=:t"),
@@ -405,7 +393,7 @@ def get_coverage(symbol: str, timeframe: str = "1d") -> Optional[dict[str, Any]]
 
 def summary(timeframe: str = "1d") -> dict[str, Any]:
     """全市场覆盖分布（审计总览）。"""
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(
             text("""
@@ -432,7 +420,7 @@ def retry_queue(limit: int = 100, timeframe: str = "1d") -> list[dict[str, Any]]
 
     只取标量列排序，不解析 JSON（missing_ranges 按需再读）。
     """
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(
             text("""
@@ -454,7 +442,7 @@ def retry_queue(limit: int = 100, timeframe: str = "1d") -> list[dict[str, Any]]
 
 def worst_offenders(limit: int = 20, timeframe: str = "1d") -> list[dict[str, Any]]:
     """缺口最大的标的（排障用）。"""
-    session = _session()
+    session = new_session()
     try:
         rows = session.execute(
             text("""

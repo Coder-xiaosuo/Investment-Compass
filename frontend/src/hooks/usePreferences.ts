@@ -1,4 +1,4 @@
-import axios from 'axios'
+import { createApi } from '@/lib/http'
 import { useCallback } from 'react'
 
 export interface PreferencesData {
@@ -9,10 +9,7 @@ export interface PreferencesData {
   raw: string
 }
 
-const api = axios.create({
-  baseURL: '/api',
-  timeout: 10000,
-})
+const api = createApi(10000)
 
 export function usePreferences() {
   const fetchPreferences = useCallback(async (): Promise<PreferencesData | null> => {

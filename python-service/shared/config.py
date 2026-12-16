@@ -7,7 +7,6 @@ import os
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
 
 from shared.deepseek_llm import DeepSeekChatOpenAI
 
@@ -19,7 +18,7 @@ load_dotenv()
 class Settings:
     DATABASE_URL: str = os.getenv(
         "DATABASE_URL",
-        "mysql+pymysql://root@localhost:3306/investment_compass?charset=utf8mb4"
+        "mysql+pymysql://root@127.0.0.1:3307/investment_compass?charset=utf8mb4"
     )
     DATABASE_POOL_SIZE: int = int(os.getenv("DATABASE_POOL_SIZE", "10"))
     DATABASE_MAX_OVERFLOW: int = int(os.getenv("DATABASE_MAX_OVERFLOW", "5"))
@@ -83,6 +82,15 @@ class Settings:
     RAG_INTEL_RETENTION_DAYS: int = int(
         os.getenv("RAG_INTEL_RETENTION_DAYS", "180")
     )
+    # 按知识源配置嵌入模型（同一 collection 内不得混用模型）。
+    # 决策文档（策略库）用 bge-small-zh 稠密检索即已达标（评测见 docs/agent/unified-rag）；
+    # 资讯/研报长篇场景待验证通过后再切换为 BAAI/bge-m3（需重索引该 collection）。
+    RAG_STRATEGY_EMBEDDING_MODEL: str = os.getenv(
+        "RAG_STRATEGY_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5"
+    )
+    RAG_INTEL_EMBEDDING_MODEL: str = os.getenv(
+        "RAG_INTEL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5"
+    )
 
 
 settings = Settings()
@@ -129,7 +137,7 @@ def get_llm(*, enable_thinking: bool | None = None) -> Any:
                 _llm_no_thinking = DeepSeekChatOpenAI(
                     model=model,
                     api_key=api_key,
-                    base_url=base_url.rstrip("/") + "/v1",
+                    base_url=base_url.rstrip("/").removesuffix("/v1") + "/v1",
                     extra_body={"thinking": {"type": "disabled"}},
                 )
                 if not api_key:
@@ -144,7 +152,7 @@ def get_llm(*, enable_thinking: bool | None = None) -> Any:
             _llm = DeepSeekChatOpenAI(
                 model=model,
                 api_key=api_key,
-                base_url=base_url.rstrip("/") + "/v1",
+                base_url=base_url.rstrip("/").removesuffix("/v1") + "/v1",
                 extra_body=extra_body,
             )
             if not api_key:
@@ -166,16 +174,6 @@ def deepseek_model_kwargs() -> dict:
         }
     return {"thinking": {"type": "disabled"}}
 
-
-# ── Shared DB engine (used by services that need direct SQLAlchemy access) ──
-_engine = create_engine(
-    settings.DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=settings.DATABASE_POOL_SIZE,
-    max_overflow=settings.DATABASE_MAX_OVERFLOW,
-    pool_recycle=settings.DATABASE_POOL_RECYCLE,
-    pool_timeout=30,
-)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 兼容层导出：RuntimeSettings 热更新配置 + 旧 DEEPSEEK_* 访问转发
@@ -254,7 +252,7 @@ class _LegacySettingsCompat:
                     "DATABASE_URL",
                     snap.get("database", {}).get(
                         "url",
-                        "mysql+pymysql://root@localhost:3306/investment_compass?charset=utf8mb4",
+                        "mysql+pymysql://root@127.0.0.1:3307/investment_compass?charset=utf8mb4",
                     ),
                 )
             ),
@@ -287,3 +285,11 @@ class _LegacySettingsCompat:
 
 settings = _LegacySettingsCompat()
 runtime_settings = _runtime_settings
+
+
+def __getattr__(name: str):
+    # Legacy evaluation scripts import this private name.
+    if name == "_engine":
+        from shared.database import engine
+        return engine
+    raise AttributeError(name)

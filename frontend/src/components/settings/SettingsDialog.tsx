@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, Eye, EyeOff, Loader2, Save, X, AlertCircle, Bot, Bell, Sliders, Cpu, Wand2, MessageSquarePlus, RefreshCw } from 'lucide-react'
+import { Check, Eye, EyeOff, Loader2, Save, X, AlertCircle, Bot, Sliders, Cpu, Wand2, RefreshCw } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useSettingsApi } from '@/hooks/useSettingsApi'
 import type {
   SettingsView,
   SettingsPatch,
   ProviderSettingsPatch,
-  FeishuSettingsPatch,
-  PushplusSettingsPatch,
   TushareSettingsPatch,
   ReasoningEffort,
 } from '@/types'
@@ -23,22 +21,6 @@ interface FormDraft {
     base_url: string
     thinking: boolean
     reasoning_effort: ReasoningEffort
-  }
-  feishu: {
-    enabled: boolean
-    webhookUrlMode: SecretMode
-    webhook_url: string
-    secretMode: SecretMode
-    secret: string
-    app_id: string
-    appSecretMode: SecretMode
-    app_secret: string
-    notify_on_order_only: boolean
-  }
-  pushplus: {
-    enabled: boolean
-    tokenMode: SecretMode
-    token: string
   }
   tushare: {
     tokenMode: SecretMode
@@ -59,7 +41,6 @@ interface SettingsDialogProps {
 
 const TABS = [
   { id: 'model', label: '大模型', icon: <Bot className="h-4 w-4" /> },
-  { id: 'notify', label: '通知渠道', icon: <Bell className="h-4 w-4" /> },
   { id: 'advanced', label: '高级设置', icon: <Sliders className="h-4 w-4" /> },
 ] as const
 
@@ -74,22 +55,6 @@ function createInitialDraft(): FormDraft {
       base_url: 'https://api.deepseek.com',
       thinking: false,
       reasoning_effort: 'medium',
-    },
-    feishu: {
-      enabled: false,
-      webhookUrlMode: 'empty',
-      webhook_url: '',
-      secretMode: 'empty',
-      secret: '',
-      app_id: '',
-      appSecretMode: 'empty',
-      app_secret: '',
-      notify_on_order_only: true,
-    },
-    pushplus: {
-      enabled: false,
-      tokenMode: 'empty',
-      token: '',
     },
     tushare: {
       tokenMode: 'empty',
@@ -113,16 +78,6 @@ function viewToDraft(view: SettingsView): FormDraft {
   d.provider.thinking = view.provider.thinking ?? false
   d.provider.reasoning_effort = view.provider.reasoning_effort ?? 'medium'
 
-  d.feishu.enabled = view.feishu.enabled ?? false
-  d.feishu.webhookUrlMode = view.feishu.webhook_url_set ? 'show' : 'empty'
-  d.feishu.secretMode = view.feishu.secret_set ? 'show' : 'empty'
-  d.feishu.app_id = view.feishu.app_id ?? ''
-  d.feishu.appSecretMode = view.feishu.app_secret_set ? 'show' : 'empty'
-  d.feishu.notify_on_order_only = view.feishu.notify_on_order_only ?? true
-
-  d.pushplus.enabled = view.pushplus.enabled ?? false
-  d.pushplus.tokenMode = view.pushplus.token_set ? 'show' : 'empty'
-
   d.tushare.tokenMode = view.tushare.token_set ? 'show' : 'empty'
 
   d.scheduler.enabled = view.scheduler.enabled ?? false
@@ -142,20 +97,6 @@ function isDirty(draft: FormDraft, view: SettingsView | null): boolean {
   if (draft.provider.base_url !== (view.provider.base_url ?? 'https://api.deepseek.com')) return true
   if (draft.provider.thinking !== (view.provider.thinking ?? false)) return true
   if (draft.provider.reasoning_effort !== (view.provider.reasoning_effort ?? 'medium')) return true
-
-  if (draft.feishu.enabled !== (view.feishu.enabled ?? false)) return true
-  if (draft.feishu.webhookUrlMode === 'edit' && draft.feishu.webhook_url !== '') return true
-  if (draft.feishu.webhookUrlMode === 'empty' && view.feishu.webhook_url_set) return true
-  if (draft.feishu.secretMode === 'edit' && draft.feishu.secret !== '') return true
-  if (draft.feishu.secretMode === 'empty' && view.feishu.secret_set) return true
-  if (draft.feishu.app_id !== (view.feishu.app_id ?? '')) return true
-  if (draft.feishu.appSecretMode === 'edit' && draft.feishu.app_secret !== '') return true
-  if (draft.feishu.appSecretMode === 'empty' && view.feishu.app_secret_set) return true
-  if (draft.feishu.notify_on_order_only !== (view.feishu.notify_on_order_only ?? true)) return true
-
-  if (draft.pushplus.enabled !== (view.pushplus.enabled ?? false)) return true
-  if (draft.pushplus.tokenMode === 'edit' && draft.pushplus.token !== '') return true
-  if (draft.pushplus.tokenMode === 'empty' && view.pushplus.token_set) return true
 
   if (draft.tushare.tokenMode === 'edit' && draft.tushare.token !== '') return true
   if (draft.tushare.tokenMode === 'empty' && view.tushare.token_set) return true
@@ -191,48 +132,6 @@ function buildPatch(draft: FormDraft, view: SettingsView | null): SettingsPatch 
   }
   if (Object.keys(providerPatch).length > 0) {
     patch.provider = providerPatch
-  }
-
-  const feishuPatch: FeishuSettingsPatch = {}
-  if (draft.feishu.enabled !== (view?.feishu.enabled ?? false)) {
-    feishuPatch.enabled = draft.feishu.enabled
-  }
-  if (draft.feishu.webhookUrlMode === 'empty') {
-    feishuPatch.webhook_url = ''
-  } else if (draft.feishu.webhookUrlMode === 'edit' && draft.feishu.webhook_url !== '') {
-    feishuPatch.webhook_url = draft.feishu.webhook_url
-  }
-  if (draft.feishu.secretMode === 'empty') {
-    feishuPatch.secret = ''
-  } else if (draft.feishu.secretMode === 'edit' && draft.feishu.secret !== '') {
-    feishuPatch.secret = draft.feishu.secret
-  }
-  if (draft.feishu.app_id !== (view?.feishu.app_id ?? '')) {
-    feishuPatch.app_id = draft.feishu.app_id
-  }
-  if (draft.feishu.appSecretMode === 'empty') {
-    feishuPatch.app_secret = ''
-  } else if (draft.feishu.appSecretMode === 'edit' && draft.feishu.app_secret !== '') {
-    feishuPatch.app_secret = draft.feishu.app_secret
-  }
-  if (draft.feishu.notify_on_order_only !== (view?.feishu.notify_on_order_only ?? true)) {
-    feishuPatch.notify_on_order_only = draft.feishu.notify_on_order_only
-  }
-  if (Object.keys(feishuPatch).length > 0) {
-    patch.feishu = feishuPatch
-  }
-
-  const pushplusPatch: PushplusSettingsPatch = {}
-  if (draft.pushplus.enabled !== (view?.pushplus.enabled ?? false)) {
-    pushplusPatch.enabled = draft.pushplus.enabled
-  }
-  if (draft.pushplus.tokenMode === 'empty') {
-    pushplusPatch.token = ''
-  } else if (draft.pushplus.tokenMode === 'edit' && draft.pushplus.token !== '') {
-    pushplusPatch.token = draft.pushplus.token
-  }
-  if (Object.keys(pushplusPatch).length > 0) {
-    patch.pushplus = pushplusPatch
   }
 
   const tusharePatch: TushareSettingsPatch = {}
@@ -359,7 +258,7 @@ function SecretField({
 }
 
 export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
-  const { get, update, validateLlm, testNotification } = useSettingsApi()
+  const { get, update, validateLlm } = useSettingsApi()
 
   const [activeTab, setActiveTab] = useState<TabId>('model')
   const [draft, setDraft] = useState<FormDraft>(createInitialDraft())
@@ -367,11 +266,6 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
   const [saving, setSaving] = useState(false)
   const [testingLlm, setTestingLlm] = useState<TestStatus>(false)
   const [llmResult, setLlmResult] = useState<{ ok: boolean; message: string; usage?: any; latency_ms?: number; model?: string } | null>(null)
-  const [testingNotify, setTestingNotify] = useState<{
-    feishu: TestStatus
-    pushplus: TestStatus
-  }>({ feishu: false, pushplus: false })
-  const [notifyResult, setNotifyResult] = useState<{ feishu?: { ok: boolean; message: string }; pushplus?: { ok: boolean; message: string } }>({})
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null)
   const [loading, setLoading] = useState(false)
 
@@ -390,8 +284,6 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
       setDraft(viewToDraft(v))
       setTestingLlm(false)
       setLlmResult(null)
-      setTestingNotify({ feishu: false, pushplus: false })
-      setNotifyResult({})
     } catch (e: any) {
       showToast(e?.message || '加载配置失败', 'error')
     } finally {
@@ -455,50 +347,6 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
         ok: false,
         message: e?.message || '连通性测试失败',
       })
-    }
-  }
-
-  const handleTestFeishu = async () => {
-    setTestingNotify((prev) => ({ ...prev, feishu: 'loading' }))
-    setNotifyResult((prev) => ({ ...prev, feishu: undefined }))
-    try {
-      const webhook_url =
-        draft.feishu.webhookUrlMode === 'show' ? undefined : draft.feishu.webhook_url || undefined
-      const secret =
-        draft.feishu.secretMode === 'show' ? undefined : draft.feishu.secret || undefined
-      const res = await testNotification({
-        type: 'feishu',
-        params: { webhook_url, secret },
-      })
-      setTestingNotify((prev) => ({ ...prev, feishu: 'ok' }))
-      setNotifyResult((prev) => ({ ...prev, feishu: { ok: true, message: res.message } }))
-    } catch (e: any) {
-      setTestingNotify((prev) => ({ ...prev, feishu: 'fail' }))
-      setNotifyResult((prev) => ({
-        ...prev,
-        feishu: { ok: false, message: e?.message || '飞书测试失败' },
-      }))
-    }
-  }
-
-  const handleTestPushplus = async () => {
-    setTestingNotify((prev) => ({ ...prev, pushplus: 'loading' }))
-    setNotifyResult((prev) => ({ ...prev, pushplus: undefined }))
-    try {
-      const token =
-        draft.pushplus.tokenMode === 'show' ? undefined : draft.pushplus.token || undefined
-      const res = await testNotification({
-        type: 'pushplus',
-        params: { token },
-      })
-      setTestingNotify((prev) => ({ ...prev, pushplus: 'ok' }))
-      setNotifyResult((prev) => ({ ...prev, pushplus: { ok: true, message: res.message } }))
-    } catch (e: any) {
-      setTestingNotify((prev) => ({ ...prev, pushplus: 'fail' }))
-      setNotifyResult((prev) => ({
-        ...prev,
-        pushplus: { ok: false, message: e?.message || 'PushPlus 测试失败' },
-      }))
     }
   }
 
@@ -695,210 +543,6 @@ export function SettingsDialog({ open, onClose }: SettingsDialogProps) {
                       )}
                     </div>
                   )}
-                </div>
-              </div>
-            ) : activeTab === 'notify' ? (
-              <div className="space-y-5">
-                <div className="rounded-xl border border-[var(--color-border-light)] bg-[var(--color-bg-subtle)] p-4">
-                  <div className="mb-3 flex items-center gap-2">
-                    <MessageSquarePlus className="h-4 w-4 text-[var(--color-accent)]" />
-                    <span className="text-sm font-medium text-[var(--color-text-primary)]">飞书 Webhook</span>
-                  </div>
-
-                  <div className="mb-4 flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      id="feishu-enabled"
-                      checked={draft.feishu.enabled}
-                      onChange={(e) => updateDraft('feishu', 'enabled', e.target.checked)}
-                      className="h-4 w-4 rounded border-[var(--color-border)] text-[var(--color-accent)] focus:ring-[var(--color-accent)]"
-                    />
-                    <label htmlFor="feishu-enabled" className="text-sm text-[var(--color-text-primary)] cursor-pointer">
-                      启用飞书通知
-                    </label>
-                  </div>
-
-                  <SecretField
-                    label="Webhook URL"
-                    placeholder="请输入飞书自定义机器人 Webhook"
-                    mode={draft.feishu.webhookUrlMode}
-                    value={draft.feishu.webhook_url}
-                    maskedValue={view?.feishu.webhook_url_masked}
-                    onModeChange={(m) => updateDraft('feishu', 'webhookUrlMode', m)}
-                    onValueChange={(v) => updateDraft('feishu', 'webhook_url', v)}
-                    onClear={() => {
-                      updateDraft('feishu', 'webhook_url', '')
-                      updateDraft('feishu', 'webhookUrlMode', 'empty')
-                    }}
-                  />
-
-                  <div className="mt-4">
-                    <SecretField
-                      label="签名校验 Secret"
-                      placeholder="请输入签名校验密钥（可选）"
-                      mode={draft.feishu.secretMode}
-                      value={draft.feishu.secret}
-                      maskedValue={view?.feishu.secret_masked}
-                      onModeChange={(m) => updateDraft('feishu', 'secretMode', m)}
-                      onValueChange={(v) => updateDraft('feishu', 'secret', v)}
-                      onClear={() => {
-                        updateDraft('feishu', 'secret', '')
-                        updateDraft('feishu', 'secretMode', 'empty')
-                      }}
-                    />
-                  </div>
-
-                  <div className="mt-4">
-                    <label className="mb-1.5 block text-xs font-medium text-[var(--color-text-secondary)]">
-                      飞书应用 App ID
-                    </label>
-                    <input
-                      type="text"
-                      value={draft.feishu.app_id}
-                      onChange={(e) => updateDraft('feishu', 'app_id', e.target.value)}
-                      placeholder="cli_xxxxxx"
-                      className="w-full rounded-lg border border-[var(--color-border)] bg-white px-3 py-2 text-sm text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-placeholder)] focus:border-[var(--color-accent)] focus:ring-2 focus:ring-[var(--color-accent-soft)]"
-                    />
-                  </div>
-
-                  <div className="mt-4">
-                    <SecretField
-                      label="飞书应用 App Secret"
-                      placeholder="请输入 App Secret"
-                      mode={draft.feishu.appSecretMode}
-                      value={draft.feishu.app_secret}
-                      maskedValue={view?.feishu.app_secret_masked}
-                      onModeChange={(m) => updateDraft('feishu', 'appSecretMode', m)}
-                      onValueChange={(v) => updateDraft('feishu', 'app_secret', v)}
-                      onClear={() => {
-                        updateDraft('feishu', 'app_secret', '')
-                        updateDraft('feishu', 'appSecretMode', 'empty')
-                      }}
-                    />
-                  </div>
-
-                  <div className="mt-4 flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      id="notify-order-only"
-                      checked={draft.feishu.notify_on_order_only}
-                      onChange={(e) => updateDraft('feishu', 'notify_on_order_only', e.target.checked)}
-                      className="h-4 w-4 rounded border-[var(--color-border)] text-[var(--color-accent)] focus:ring-[var(--color-accent)]"
-                    />
-                    <label htmlFor="notify-order-only" className="text-sm text-[var(--color-text-primary)] cursor-pointer">
-                      仅在交易信号时通知
-                    </label>
-                  </div>
-
-                  <div className="mt-4">
-                    <button
-                      type="button"
-                      onClick={handleTestFeishu}
-                      disabled={testingNotify.feishu === 'loading'}
-                      className="flex items-center gap-2 rounded-lg border border-[var(--color-border)] bg-white px-4 py-2 text-sm font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-                    >
-                      {testingNotify.feishu === 'loading' ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-[var(--color-accent)]" />
-                      ) : (
-                        <RefreshCw className="h-4 w-4 text-[var(--color-accent)]" />
-                      )}
-                      {testingNotify.feishu === 'loading' ? '测试中…' : '测试飞书'}
-                    </button>
-                    {testingNotify.feishu !== false && testingNotify.feishu !== 'loading' && notifyResult.feishu && (
-                      <div
-                        className={cn(
-                          'mt-2 rounded-lg border px-3 py-2 text-xs',
-                          testingNotify.feishu === 'ok'
-                            ? 'border-green-200 bg-green-50 text-green-700'
-                            : 'border-red-200 bg-red-50 text-red-700',
-                        )}
-                      >
-                        {testingNotify.feishu === 'ok' ? (
-                          <div className="flex items-center gap-1.5">
-                            <Check className="h-3.5 w-3.5" />
-                            <span>{notifyResult.feishu.message}</span>
-                          </div>
-                        ) : (
-                          <div className="flex items-start gap-1.5">
-                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                            <span>{notifyResult.feishu.message}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-[var(--color-border-light)] bg-[var(--color-bg-subtle)] p-4">
-                  <div className="mb-3 flex items-center gap-2">
-                    <Bell className="h-4 w-4 text-[var(--color-accent)]" />
-                    <span className="text-sm font-medium text-[var(--color-text-primary)]">PushPlus</span>
-                  </div>
-
-                  <div className="mb-4 flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      id="pushplus-enabled"
-                      checked={draft.pushplus.enabled}
-                      onChange={(e) => updateDraft('pushplus', 'enabled', e.target.checked)}
-                      className="h-4 w-4 rounded border-[var(--color-border)] text-[var(--color-accent)] focus:ring-[var(--color-accent)]"
-                    />
-                    <label htmlFor="pushplus-enabled" className="text-sm text-[var(--color-text-primary)] cursor-pointer">
-                      启用 PushPlus 通知
-                    </label>
-                  </div>
-
-                  <SecretField
-                    label="PushPlus Token"
-                    placeholder="请输入 PushPlus Token"
-                    mode={draft.pushplus.tokenMode}
-                    value={draft.pushplus.token}
-                    maskedValue={view?.pushplus.token_masked}
-                    onModeChange={(m) => updateDraft('pushplus', 'tokenMode', m)}
-                    onValueChange={(v) => updateDraft('pushplus', 'token', v)}
-                    onClear={() => {
-                      updateDraft('pushplus', 'token', '')
-                      updateDraft('pushplus', 'tokenMode', 'empty')
-                    }}
-                  />
-
-                  <div className="mt-4">
-                    <button
-                      type="button"
-                      onClick={handleTestPushplus}
-                      disabled={testingNotify.pushplus === 'loading'}
-                      className="flex items-center gap-2 rounded-lg border border-[var(--color-border)] bg-white px-4 py-2 text-sm font-medium text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-                    >
-                      {testingNotify.pushplus === 'loading' ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-[var(--color-accent)]" />
-                      ) : (
-                        <RefreshCw className="h-4 w-4 text-[var(--color-accent)]" />
-                      )}
-                      {testingNotify.pushplus === 'loading' ? '测试中…' : '测试 PushPlus'}
-                    </button>
-                    {testingNotify.pushplus !== false && testingNotify.pushplus !== 'loading' && notifyResult.pushplus && (
-                      <div
-                        className={cn(
-                          'mt-2 rounded-lg border px-3 py-2 text-xs',
-                          testingNotify.pushplus === 'ok'
-                            ? 'border-green-200 bg-green-50 text-green-700'
-                            : 'border-red-200 bg-red-50 text-red-700',
-                        )}
-                      >
-                        {testingNotify.pushplus === 'ok' ? (
-                          <div className="flex items-center gap-1.5">
-                            <Check className="h-3.5 w-3.5" />
-                            <span>{notifyResult.pushplus.message}</span>
-                          </div>
-                        ) : (
-                          <div className="flex items-start gap-1.5">
-                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                            <span>{notifyResult.pushplus.message}</span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
                 </div>
               </div>
             ) : (

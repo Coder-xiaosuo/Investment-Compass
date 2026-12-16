@@ -1,4 +1,4 @@
-import axios from 'axios'
+import { createApi } from '@/lib/http'
 import type { Conversation, ChatMessage } from '@/types'
 
 /** Python 后端通用响应包装 */
@@ -41,12 +41,14 @@ function mapMessage(raw: any): ChatMessage {
   }
 }
 
-const api = axios.create({
-  baseURL: '/api',
-  timeout: 30000,
+const api = createApi(30000)
+
+api.interceptors.response.use((response) => {
+  if (response.data.code !== 0) throw new Error(response.data.message || '会话操作失败')
+  return response
 })
 
-export function useChatApi() {
+function createChatApi() {
   const createConversation = async (title?: string, kind?: string): Promise<Conversation> => {
     const res = await api.post<ApiResponse<any>>('/chat/conversation', { title, kind: kind || 'analysis' })
     return mapConversation(res.data.data)
@@ -61,11 +63,6 @@ export function useChatApi() {
     await api.put<ApiResponse<any>>(`/chat/conversation/${id}/title`, { title })
   }
 
-  const getConversation = async (id: string): Promise<Conversation> => {
-    const res = await api.get<ApiResponse<any>>(`/chat/conversation/${id}`)
-    return mapConversation(res.data.data)
-  }
-
   const archiveConversation = async (id: string): Promise<void> => {
     await api.put(`/chat/conversation/${id}/archive`)
   }
@@ -74,41 +71,27 @@ export function useChatApi() {
     await api.delete(`/chat/conversation/${id}`)
   }
 
-  const getMessages = async (
-    id: string,
-    page = 1,
-    pageSize = 50,
-  ): Promise<ChatMessage[]> => {
-    const res = await api.get<ApiResponse<{ items: any[] }>>(
+  const getMessages = async (id: string, before?: number) => {
+    const res = await api.get<ApiResponse<{ items: any[]; next_before?: number }>>(
       `/chat/conversation/${id}/message`,
-      { params: { page, pageSize } },
+      { params: { before, pageSize: 50 } },
     )
-    return (res.data.data?.items || []).map(mapMessage)
-  }
-
-  const sendMessage = async (
-    id: string,
-    content: string,
-    contentType = 'text',
-  ): Promise<{ user_message: ChatMessage; assistant_message: ChatMessage }> => {
-    const res = await api.post<ApiResponse<any>>(
-      `/chat/conversation/${id}/message`,
-      { content, content_type: contentType },
-    )
-    return {
-      user_message: mapMessage(res.data.data.user_message),
-      assistant_message: mapMessage(res.data.data.assistant_message),
-    }
+    const data = res.data.data
+    return { items: data.items.map(mapMessage), before: data.next_before ?? null }
   }
 
   return {
     createConversation,
     listConversations,
     renameConversation,
-    getConversation,
     archiveConversation,
     deleteConversation,
     getMessages,
-    sendMessage,
   }
+}
+
+const chatApi = createChatApi()
+
+export function useChatApi() {
+  return chatApi
 }

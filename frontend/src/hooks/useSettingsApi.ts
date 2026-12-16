@@ -1,17 +1,13 @@
-import axios from 'axios'
+import { createApi } from '@/lib/http'
 import { useCallback } from 'react'
 import type {
   SettingsView,
   SettingsPatch,
   ReasoningEffort,
   ValidateLlmResult,
-  TestNotificationResult,
 } from '../types'
 
-const api = axios.create({
-  baseURL: '/api',
-  timeout: 10000,
-})
+const api = createApi(10000)
 
 export function useSettingsApi() {
   const get = useCallback(async (): Promise<SettingsView> => {
@@ -53,20 +49,5 @@ export function useSettingsApi() {
     [],
   )
 
-  const testNotification = useCallback(
-    async (body: {
-      type: 'feishu' | 'pushplus'
-      params?: Record<string, any>
-    }): Promise<TestNotificationResult> => {
-      const res = await api.post<{ code: number; data: TestNotificationResult; message?: string }>(
-        '/settings/test-notification',
-        body,
-      )
-      if (res.data.code !== 0) throw new Error(res.data.message || 'test-notification failed')
-      return res.data.data
-    },
-    [],
-  )
-
-  return { get, update, validateLlm, testNotification }
+  return { get, update, validateLlm }
 }
